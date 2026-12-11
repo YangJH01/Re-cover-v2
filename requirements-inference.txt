@@ -1,0 +1,21 @@
+# Phase 1 inference & quantization dependencies (Windows / Python 3.11.8 / RTX 4070 12GB)
+# PyTorch CUDA is installed separately via PyTorch index before this file:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#   (fallback if needed: https://download.pytorch.org/whl/cu126)
+
+diffusers>=0.34.0
+transformers>=4.49.0
+accelerate>=1.3.0
+safetensors>=0.4.5
+peft>=0.14.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+ftfy>=6.2.0
+gguf>=0.10.0
+optimum-quanto>=0.2.6
+huggingface-hub>=0.27.0
+imageio[ffmpeg]>=2.36.0
+opencv-python>=4.10.0
+pillow>=10.4.0
+numpy>=1.26.0
+psutil>=6.0.0

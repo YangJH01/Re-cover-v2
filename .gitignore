@@ -38,3 +38,12 @@ live2d/data/**/*.mp4
 Thumbs.db
 .vscode/
 .idea/
+
+# Phase 1 inference environment & large ML artifacts
+.venv/
+outputs/
+*.safetensors
+*.gguf
+*.ckpt
+*.pt
+*.pth
