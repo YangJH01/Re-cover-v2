@@ -8,7 +8,8 @@ from time import perf_counter
 import numpy as np
 from PIL import Image
 
-from .inputs import grid_size, open_rgb
+from .evidence import ContextPredictor, Evidence
+from .inputs import SURFACES, grid_size, open_rgb
 from .planner import TextGuard, make_plan
 from .render import Loop, write_loop
 
@@ -29,6 +30,9 @@ class CoverAnimator:
         self.guard = TextGuard(model / "ppocr.onnx") if (model / "ppocr.onnx").is_file() else None
         self._lite = None
         self._cuda = None
+        self.context_path = model / "scene.onnx"
+        self._context = None
+        self.motion_only = motion_only
         if (model / "motion.onnx").is_file():
             if (model / "head.safetensors").is_file():
                 raise ValueError("Use separate directories for ONNX and PyTorch checkpoints")
@@ -44,9 +48,11 @@ class CoverAnimator:
             raise FileNotFoundError(f"Expected motion.onnx or head.safetensors in {model}")
         import torch
 
+        from .activity import load_activity
         from .encoder import PatchEncoder
         from .head import load_head
         from .material import load_material
+        from .surface import load_surface
 
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         if self.device.type == "cuda":
@@ -55,24 +61,67 @@ class CoverAnimator:
         self.material = None
         if (model / "material.safetensors").is_file() and not motion_only:
             self.material = load_material(model / "material.safetensors", self.device)
+        self.activity = None
+        self.surface = None
+        if (model / "activity.safetensors").is_file() and not motion_only:
+            self.activity = load_activity(model / "activity.safetensors", self.device)
+        if (model / "surface.safetensors").is_file() and self.material is not None:
+            self.surface = load_surface(model / "surface.safetensors", self.device)
         weights = encoder or (model / "encoder" if (model / "encoder").is_dir() else None)
         self.encoder = PatchEncoder(weights, self.device)
 
     def predict(self, image):
+        output, materials, _ = self.analyze(image, studio=False)
+        return output, materials
+
+    def analyze(self, image, *, studio=True, context=True):
+        use_vision = studio and context and not self.motion_only and self.context_path.is_file()
+        compact = studio and not use_vision
         if self._lite is not None:
-            return self._lite.predict(image)
+            output, materials, evidence = self._lite.analyze(image, studio, compact=compact)
+        else:
+            output, materials, evidence = self._predict_torch(image, studio, compact)
+        if use_vision:
+            if self._context is None:
+                self._context = ContextPredictor(self.context_path)
+            evidence.set_context(self._context(image), "vision")
+        return output, materials, evidence
+
+    def _predict_torch(self, image, studio, compact):
         import torch
 
         with torch.inference_mode():
-            grid = grid_size(image.size, self.budget)
-            features = self.encoder(image, grid, intermediate=self.head.channels == 768)
-            output = self.head(features[None])[0].cpu().numpy()
+            evidence = Evidence()
+            grids = {}
+            activity = self.activity if studio else None
+            surface = self.surface if studio else None
+            detail = 576 if compact and surface is not None else 1296
+
+            def get(budget):
+                if budget not in grids:
+                    middle = any(
+                        m is not None and n == budget and m.channels == 768
+                        for m, n in ((self.head, self.budget), (activity, 576), (surface, detail))
+                    )
+                    grids[budget] = self.encoder(image, grid_size(image.size, budget), intermediate=middle)
+                return grids[budget]
+
+            output = self.head(get(self.budget)[None, : self.head.channels])[0].cpu().numpy()
             materials = {}
             if self.material is not None:
-                if self.budget != 1296:
-                    features = self.encoder(image, grid_size(image.size, 1296))
-                materials = self.material.maps(features)
-            return output, materials
+                materials = self.material.maps(get(detail))
+            if activity is not None:
+                from .lite import inputs
+
+                pixels = torch.from_numpy(inputs(image, 576)["pixels"]).to(self.device)
+                evidence.activity = activity(get(576)[None], pixels)[0].cpu().numpy()
+            if surface is not None:
+                features = get(detail)
+                regions, score = surface(features.flatten(1).T[None])
+                maps = regions[0].T.sigmoid().reshape(-1, *features.shape[1:]).cpu().numpy()
+                evidence.surfaces = dict(zip(SURFACES, maps, strict=True))
+                evidence.set_context(score[0].cpu().numpy() * 3 - 12, "student")
+            return output, materials, evidence
 
     def animate(
         self,
@@ -86,6 +135,8 @@ class CoverAnimator:
         layers=True,
         save_maps=False,
         frame_workers=1,
+        studio=False,
+        context=True,
     ):
         count = round(seconds * fps)
         if count < 2 or fps < 1:
@@ -97,27 +148,53 @@ class CoverAnimator:
         start = perf_counter()
         image = open_rgb(source)
         rgb = display_image(image, side)
+        # Avoid erasing hair-thin strands or printed strokes in thumbnail-sized previews.
+        working = display_image(image, 320) if studio and side < 320 else rgb
         decoded = perf_counter()
-        output, materials = self.predict(image)
+        if studio and (self.motion_only or not layers):
+            raise ValueError("Studio requires materials and layers")
+        output, materials, evidence = self.analyze(image, studio=studio, context=context)
         predicted = perf_counter()
-        text = self.guard(rgb) if self.guard else np.zeros(rgb.shape[:2], np.float32)
-        plan = make_plan(rgb, output, materials, text, layers=layers)
-        loop = Loop(rgb, plan, strength)
+        text = self.guard(working) if self.guard else np.zeros(working.shape[:2], np.float32)
+        if studio:
+            from .studio.director import build_scene
+
+            loop = build_scene(working, output, materials, text, strength, evidence)
+            if working is not rgb:
+                loop.preview = rgb
+                loop.info["working_size"] = [working.shape[1], working.shape[0]]
+            subject = loop.name
+            cutout = loop.cutout
+        else:
+            plan = make_plan(rgb, output, materials, text, layers=layers)
+            loop = Loop(rgb, plan, strength)
+            subject = plan.subject
+            cutout = plan.cutout
         planned = perf_counter()
         write_loop(loop, dest, count, fps, workers=frame_workers)
         done = perf_counter()
         if save_maps:
-            maps = {
-                "prediction": output,
-                "flow": plan.flow,
-                "sway": plan.sway,
-                "ripple": plan.ripple,
-                "guard": plan.guard,
-                "light": plan.light,
-                "detected_text": text,
-            }
-            if plan.cutout is not None:
-                maps["cutout"] = plan.cutout
+            maps = {"prediction": output, "detected_text": text}
+            if studio:
+                maps.update(guard=loop.guard, applied=loop.control, **loop.extra)
+                if loop.matte is not None and cutout is None:
+                    maps["matte"] = loop.matte
+                if evidence.activity is not None:
+                    maps["activity"] = evidence.activity
+                maps.update({"material_" + k: v for k, v in evidence.surfaces.items()})
+                maps.update({"score_" + k: v for k, v in evidence.concepts.items()})
+            else:
+                maps.update(
+                    flow=plan.flow, sway=plan.sway, ripple=plan.ripple, guard=plan.guard, light=plan.light
+                )
+            if cutout is not None:
+                maps["cutout"] = cutout
+            if working is not rgb:
+                import cv2
+
+                for name, field in maps.items():
+                    if np.shape(field) == working.shape[:2]:
+                        maps[name] = cv2.resize(field, rgb.shape[:2][::-1], interpolation=cv2.INTER_AREA)
             np.savez_compressed(dest.with_suffix(".maps.npz"), **maps)
         return {
             "output": str(dest),
@@ -126,8 +203,9 @@ class CoverAnimator:
             "frames": count,
             "frame_workers": frame_workers,
             "fps": fps,
-            "subject": plan.subject,
-            "cutout": plan.cutout is not None,
+            "subject": subject,
+            "cutout": cutout is not None,
+            **({"studio": loop.info} if studio else {}),
             "material_model": bool(materials),
             "text_detector": bool(self.guard),
             "device": str(self.device),
@@ -162,7 +240,17 @@ def main():
     parser.add_argument("--motion-only", action="store_true", help="Disable the optional material model")
     parser.add_argument("--no-layers", action="store_true", help="Use a single warp without cutouts")
     parser.add_argument("--save-maps", action="store_true", help="Save control maps next to each loop")
+    parser.add_argument(
+        "--studio", action="store_true", help="Infer the composition and animate related parts together"
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Use the distilled scene estimate without the optional vision tower",
+    )
     args = parser.parse_args()
+    if args.studio and (args.motion_only or args.no_layers):
+        parser.error("--studio requires materials and layers")
     if len({p.stem.casefold() for p in args.images}) != len(args.images):
         parser.error("Use distinct filename stems for a batch")
     start = perf_counter()
@@ -178,6 +266,8 @@ def main():
             seconds=args.seconds,
             fps=args.fps,
             frame_workers=args.frame_workers,
+            studio=args.studio,
+            context=not args.compact,
             strength=args.strength,
             layers=not args.no_layers,
             save_maps=args.save_maps,

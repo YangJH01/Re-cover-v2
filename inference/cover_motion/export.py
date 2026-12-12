@@ -10,11 +10,13 @@ import onnx
 import torch
 from torch.nn import functional as F
 
+from .activity import load_activity
 from .encoder import PatchEncoder
 from .head import load_head
-from .inputs import MATERIALS, PATCH, REVISION
+from .inputs import CONCEPTS, MATERIALS, PATCH, REVISION, SURFACES
 from .lite import FORMAT, LitePredictor
 from .material import load_material
+from .surface import load_surface
 
 
 class Graph(torch.nn.Module):
@@ -27,9 +29,17 @@ class Graph(torch.nn.Module):
         self.head, self.budget = load_head(source / "head.safetensors", "cpu")
         path = source / "material.safetensors"
         self.material = load_material(path, "cpu") if path.is_file() else None
+        path = source / "activity.safetensors"
+        self.activity = load_activity(path, "cpu") if path.is_file() else None
+        path = source / "surface.safetensors"
+        self.surface = load_surface(path, "cpu") if path.is_file() else None
+        if self.surface is not None and self.material is None:
+            raise ValueError("Studio requires the base material head")
 
     def forward(self, pixels):
-        multi = self.head.channels == 768
+        multi = any(
+            net is not None and net.channels == 768 for net in (self.head, self.activity, self.surface)
+        )
         output = self.encoder(pixels, output_hidden_states=multi)
         height, width = pixels.shape[-2:]
         h, w = height // PATCH, width // PATCH
@@ -38,11 +48,19 @@ class Graph(torch.nn.Module):
         if multi:
             middle = F.normalize(output.hidden_states[8][:, 1:], dim=2)
             features = torch.cat((last, middle), dim=2)
-        controls = self.head(features.transpose(1, 2).reshape(1, self.head.channels, h, w))
-        if self.material is None:
-            return controls
-        scores = self.material(last).sigmoid().transpose(1, 2)
-        return controls, scores.reshape(1, len(MATERIALS), h, w)
+        spatial = features.transpose(1, 2).reshape(1, -1, h, w)
+        result = [self.head(spatial[:, : self.head.channels])]
+        if self.material is not None:
+            scores = self.material(last).sigmoid().transpose(1, 2)
+            result.append(scores.reshape(1, len(MATERIALS), h, w))
+        if self.activity is not None:
+            result.append(self.activity(spatial, pixels))
+        if self.surface is not None:
+            regions, context = self.surface(features)
+            result.extend(
+                [regions.sigmoid().transpose(1, 2).reshape(1, len(SURFACES), h, w), context * 3 - 12]
+            )
+        return tuple(result) if len(result) > 1 else result[0]
 
 
 def write_model(source, dest, bits):
@@ -50,8 +68,12 @@ def write_model(source, dest, bits):
     outputs = ["controls"]
     if graph.material is not None:
         outputs.append("materials")
+    if graph.activity is not None:
+        outputs.append("activity")
+    if graph.surface is not None:
+        outputs.extend(["surfaces", "concepts"])
     axes = {"pixels": {2: "height", 3: "width"}}
-    axes.update({name: {2: "rows", 3: "cols"} for name in outputs})
+    axes.update({name: {2: "rows", 3: "cols"} for name in outputs if name != "concepts"})
     path = dest / "motion.onnx"
     torch.onnx.export(
         graph,
@@ -90,12 +112,15 @@ def write_model(source, dest, bits):
             "budget": str(graph.budget),
             "materials": ",".join(MATERIALS) if graph.material is not None else "",
             "matmul_weight_bits": str(bits),
+            "surfaces": ",".join(SURFACES) if graph.surface is not None else "",
+            "concepts": ",".join(CONCEPTS) if graph.surface is not None else "",
+            "activity": "flow,color,cos2,sin2" if graph.activity is not None else "",
         },
     )
     onnx.checker.check_model(model)
     onnx.save(model, path)
     LitePredictor(path)
-    for name in ("ppocr.onnx", "Apache-2.0.txt", "OpenCV-PP-OCR-LICENSE.txt"):
+    for name in ("ppocr.onnx", "Apache-2.0.txt", "OpenCV-PP-OCR-LICENSE.txt", "scene.onnx"):
         if (source / name).is_file():
             shutil.copyfile(source / name, dest / name)
 
