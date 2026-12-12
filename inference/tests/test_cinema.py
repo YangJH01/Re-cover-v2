@@ -21,8 +21,10 @@ from inference.cover_motion.cinema.grounding import (
 )
 from inference.cover_motion.cinema.matting import Inpaint, matte, narrow_part
 from inference.cover_motion.cinema.objects import over
-from inference.cover_motion.cinema.print_light import caption_margin
+from inference.cover_motion.cinema.print_light import caption_margin, hard_surface
 from inference.cover_motion.cinema.select import animal_scene, object_scene
+from inference.cover_motion.cinema.shore import crest_angle
+from inference.cover_motion.cinema.silhouette import SilhouetteScene, StreamerScene
 from inference.cover_motion.cinema.vision import agreement
 from inference.cover_motion.cinema.weather import envelopes
 from inference.cover_motion.evidence import Evidence
@@ -106,6 +108,69 @@ class RegionTests(unittest.TestCase):
 
 
 class LayerTests(unittest.TestCase):
+    def test_paint_on_a_wall_must_reach_the_filament_detector(self):
+        rgb = np.full((161, 236, 3), 170, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["water"][:] = 0.85
+        s = Direction(rgb, pred, fields, text, Evidence())
+        mask = np.ones_like(text, np.uint8)
+        wall, floor, drip = [
+            Region(Suggestion(word, (0, 0, 1, 1), "protect"), mask, 0.81)
+            for word in ("wall", "floor", "ink drips")
+        ]
+        source = TideScene(s, 1)
+        source.name = "paper-motion"
+        s.intent = "drip"
+        self.assertIsNone(hard_surface(s, [wall, floor, drip], 1, source))
+        self.assertIsNotNone(hard_surface(s, [wall, floor], 1, source))
+
+    def test_crest_orientation_uses_only_repeating_patterns_on_the_water(self):
+        y, x = np.indices((162, 211))
+        gray = np.uint8(122 + 94 * np.cos((x + y) * 0.61))
+        water = np.zeros_like(gray, np.float32)
+        water[48:103, 30:190] = 1
+        gray[water == 0] = np.uint8(122 + 94 * np.sin(x[water == 0] * 0.52))
+        rgb = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        self.assertAlmostEqual(crest_angle(rgb, water), -np.pi / 4, delta=0.06)
+        self.assertEqual(crest_angle(rgb, 0 * water), 0)
+        self.assertEqual(crest_angle(rgb * 0 + 127, water), 0)
+
+    def test_connected_silhouettes_keep_the_background_text_and_close_the_loop(self):
+        rgb = np.full((161, 236, 3), 44, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        text[126:150, 98:152] = 1
+        rgb[132:144, 104:145:4] = 242
+        figures = []
+        for x in (40, 112):
+            mask = np.zeros_like(text, np.uint8)
+            mask[46:100, x + 20 : x + 51] = 1
+            mask[63:80, x : x + 74] = 1
+            rgb[mask > 0] = (212, 130, 81)
+            figures.append(
+                Region(Suggestion("figure", (x / 236, 0.26, (x + 74) / 236, 0.64), "float"), mask, 0.89)
+            )
+        s = Direction(rgb, pred, fields, text, Evidence())
+        scene = SilhouetteScene(s, 1, figures, True)
+        for t in (0, 0.13, 0.42, 0.78):
+            image = scene.frame(t)
+            self.assertEqual(cv2.connectedComponents(np.uint8(image[:118, :, 0] > 155))[0], 2)
+            self.assertTrue((image[132:144, 104:145:4] > 226).all())
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_small_streamers_stay_anchored(self):
+        rgb = np.full((193, 264, 3), 100, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        mask = np.zeros_like(text, np.uint8)
+        mask[40:83, 92:109] = 1
+        rgb[mask > 0] = (231, 52, 23)
+        rgb[83:132, 99:101] = 180
+        flag = Region(Suggestion("flag", (0.32, 0.2, 0.42, 0.45), "flutter"), mask, 0.91)
+        s = Direction(rgb, pred, fields, text, Evidence())
+        scene = StreamerScene(s, 1, [flag])
+        self.assertTrue(np.any(scene.frame(0.2)[40:72] != scene.frame(0.75)[40:72]))
+        np.testing.assert_array_equal(scene.frame(0.3)[110:], rgb[110:])
+        np.testing.assert_array_equal(scene.frame(1), scene.frame(0))
+
     def test_a_hand_connected_to_an_arm_is_not_a_floating_prop(self):
         rgb = np.full((200, 200, 3), 80, np.uint8)
         pred, text, fields = blank(200, 200)

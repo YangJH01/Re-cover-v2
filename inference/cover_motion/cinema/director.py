@@ -3,7 +3,7 @@
 import cv2
 import numpy as np
 
-from ..studio.ambient import ambient
+from ..studio.ambient import AtmosphereScene, ambient
 from ..studio.core import patch
 from ..studio.director import Signals, principal
 from ..studio.flame import FlameScene
@@ -15,6 +15,7 @@ from .graphics import (
     RadianceScene,
     SphereScene,
     WheelScene,
+    center,
     circle_evidence,
     color_disk,
     dots,
@@ -25,12 +26,14 @@ from .print_light import caption_margin, hard_surface
 from .rain import Shower
 from .select import animal_scene, find, object_scene
 from .shore import shore
+from .silhouette import StreamerScene, silhouettes
 from .weather import WeatherScene
 
 
 class Direction(Signals):
     def __init__(self, image, prediction, materials, detected, evidence):
         super().__init__(image, prediction, materials, detected, evidence)
+        self.intent = ""
         if evidence.response is None:
             self.persistence = np.full(image.shape[:2], 0.18, np.float32)
             self.energy = self.persistence
@@ -55,6 +58,18 @@ class Direction(Signals):
 
 def artwork(s, regions, strength):
     image = s.image
+    if s.intent == "spin" and s.score("circle") > 0.52:
+        for item in find(regions, "spoke dial wheel"):
+            if 0.04 < item.mask.mean() < 0.49:
+                return RadianceScene(s, strength, "orbit-light", regions, origin=center(item.mask))
+    if s.score("meteor", "space") > 0.45:
+        anchors = find(regions, "burst plume explosion lattice sphere trail")
+        points = find(regions, "shooting craft meteor comet rocket")
+        if anchors and points:
+            x, y = center(anchors[0].mask)
+            a, b = center(points[0].mask)
+            if np.hypot(a - x, b - y) > 0.18 * min(s.grid):
+                return RadianceScene(s, strength, "streak", regions, origin=(x, y), travel=(a, b))
     # Look for a size-consistent family of marks before moving any one of them.
     if s.detected.mean() < 0.18 and s.score("type") < 0.68:
         grid = dots(image)
@@ -162,6 +177,27 @@ def direct(s, regions, strength, fill):
         return scene
     if scene.name == "feather" and not find(regions, "smoke vapor mist"):
         return scene
+    if scene.name in ("light-sweep", "atmosphere", "grounded", "suspended"):
+        group = silhouettes(s, regions, strength)
+        if group is not None:
+            return group
+    if scene.name == "atmosphere" and s.score("flag", "fabric") > 0.17:
+        flags = [
+            r
+            for r in find(regions, "sail pennant flag streamer")
+            if r.quality > 0.78 and 0.0004 < r.mask.mean() < 0.045 and r.action == "flutter"
+        ]
+        if flags and (len(flags) > 1 or s.guard[flags[0].mask > 0].mean() < 0.08):
+            return StreamerScene(s, strength, flags)
+    if scene.name == "window-light" and s.intent == "air" and s.peak("sky") > 0.50:
+        return WeatherScene(s, strength, regions, "moving-mist", preserve_lines=True)
+    if scene.name == "floating-lights" and (
+        find(regions, "ground floor")
+        and s.score("stars", "glow") < 0.25
+        or s.peak("figure") > 0.35
+        and s.score("line", "building") > 0.45
+    ):
+        return AtmosphereScene(s, strength, fixed_lines=True)
     drape = garment(s, regions, strength, fill)
     if drape is not None:
         return drape
@@ -200,6 +236,8 @@ def direct(s, regions, strength, fill):
         and find(regions, "plant leaf")
     ):
         return WeatherScene(s, strength, regions, "canopy")
+    if scene.name == "paper-motion" and find(regions, "tree leaf foliage") and s.peak("sky") > 0.25:
+        return WeatherScene(s, strength, regions, "canopy", preserve_lines=True)
     alternative = object_scene(s, regions, strength, fill)
     if alternative is not None:
         return alternative
@@ -249,6 +287,10 @@ def direct(s, regions, strength, fill):
         design = artwork(s, regions, strength)
         if design is not None:
             return design
+    # Rigid type is a last fallback. It must never discard a supported
+    # moving layer elsewhere on the cover.
+    if scene.name == "light-sweep" and scene.flow is not None and s.score("type") > 0.55:
+        return AtmosphereScene(s, strength, fixed_lines=True)
     return scene
 
 

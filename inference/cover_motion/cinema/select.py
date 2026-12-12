@@ -9,6 +9,7 @@ from .objects import AnimalScene, ObjectScene, union
 # These words describe support and material, not an artist or an album.
 RIGID = frozenset(
     [
+        "structure",
         "building",
         "tower",
         "chimney",
@@ -153,6 +154,20 @@ def object_scene(s, parts, strength, fill):
         if has(r, "flower petal leaf leaves foliage stem plant blossom bouquet frond")
         and r.mask.mean() > 0.006
     ]
+    if (
+        s.intent == "foliage"
+        and not petals
+        and not find(parts, "leaf leaves foliage branch branches frond flower forest")
+    ):
+        plants = [
+            p
+            for p in find(moving, "tree sapling")
+            if not has(p, "canopy") and free(p) and 0.004 < p.mask.mean() < 0.20
+        ]
+        if len(plants) == 1:
+            _, _, tw, th = cv2.boundingRect(plants[0].mask)
+            if th > 1.6 * tw:
+                return group("stem", plants)
     # Several overlapping masks can describe parts of one cropped plant.
     # Check which edges they actually touch before choosing a pivot.
     edges = set()

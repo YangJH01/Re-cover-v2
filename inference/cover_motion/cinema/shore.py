@@ -11,6 +11,28 @@ from .select import LIQUID, find, rigid, words
 from .weather import envelopes
 
 
+def crest_angle(image, water):
+    """Estimate the tangent of repeated ripples, modulo 180 degrees."""
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1)
+    power = gx * gx + gy * gy
+    inside = (water > 0.65) & (power > 215)
+    if inside.mean() < 0.025:
+        return 0.0
+    # Each sample votes in double-angle space. Sublinear weights keep one
+    # sharp horizon from dominating all the small crests inside the mask.
+    weight = power[inside] ** (-0.75)
+    x, y = gx[inside], gy[inside]
+    c = ((y * y - x * x) * weight).sum()
+    s = -(2 * x * y * weight).sum()
+    concentration = np.hypot(c, s) / np.sum(weight * power[inside])
+    angle = float(np.arctan2(s, c) / 2)
+    if concentration < 0.29 or not 0.14 < abs(angle) < 1.12:
+        return 0.0
+    return angle
+
+
 class ShoreScene(TideScene):
     def __init__(self, s, strength, regions, liquid):
         super().__init__(s, strength)
@@ -78,6 +100,10 @@ class ShoreScene(TideScene):
         wet = np.maximum(wet, 0.86 * smooth(material, 0.39, 0.73) * self.water)
         # Sharp waterline from segmentation, not an upscaled patch transition.
         self.water = wet * (0.81 + 0.19 * self.water) * free
+        self.angle = crest_angle(self.image, self.water)
+        if self.angle:
+            self.wavefronts(0, self.water)
+            self.info["water_angle_deg"] = round(float(np.degrees(self.angle)), 2)
         self.amp = self.water * (0.84 + 0.41 * s.motion) * u * strength * (0.57 + self.depth)
         self.breeze *= free
         self.cloud *= free

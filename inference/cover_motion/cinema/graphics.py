@@ -444,7 +444,7 @@ class SphereScene(Scene):
 class RadianceScene(Scene):
     """Evolving local light sources selected from existing pigment and contrast."""
 
-    def __init__(self, s, strength, kind, parts):
+    def __init__(self, s, strength, kind, parts, *, origin=None, travel=None):
         im = s.image
         super().__init__(im, strength, kind, np.zeros_like(s.guard))
         rgb = im.astype(np.float32)
@@ -508,7 +508,11 @@ class RadianceScene(Scene):
             self.control *= smooth(edge, 0.024 * self.h, 0.105 * self.h)
             self.guard = blur(s.guard.copy(), max(1, 5 * u))
         main = [r for r in targets if 0.025 < r.mask.mean() < 0.59]
-        cx, cy = center(main[0].mask if main and kind == "orbit-light" else self.control > 0.35)
+        cx, cy = (
+            origin
+            if origin is not None
+            else center(main[0].mask if main and kind == "orbit-light" else self.control > 0.35)
+        )
         rx, ry = self.x - cx, self.y - cy
         radius = np.hypot(rx, ry)
         distance = radius / min(self.h, self.w)
@@ -521,6 +525,16 @@ class RadianceScene(Scene):
             self.path = p[labels] + 0.26 * self.y / self.h
         if kind == "radiating":
             self.path = tau * (distance * 2.62 + 0.09 * np.cos(3 * self.path))
+        if travel:
+            # Move highlights along an existing trail. The outer silhouette
+            # and individual fragments keep their original shape.
+            tx, ty = travel[0] - cx, travel[1] - cy
+            length = max(1, float(np.hypot(tx, ty)))
+            along = (tx * rx + ty * ry) / (length * length)
+            offset = (ty * rx - tx * ry) / (length * length)
+            self.path = tau * (along + 0.33 * offset**2)
+            self.control *= np.exp(-1.23 * offset**2) * smooth(along, -0.51, 0.05)
+            self.info["destination"] = [round(float(x)) for x in travel]
         self.rim = tau * (1.4 * distance + 0.19 * self.y / self.h)
         self.emission = self.control[..., None] * (rgb + 38)
         self.info.update(center=[round(cx), round(cy)])
@@ -551,6 +565,8 @@ class RadianceScene(Scene):
                 + 0.13 * np.sin(7 * a + self.path)
             )
             gain = 0.46 * gain + 0.12
+        elif self.name == "streak":
+            gain = 1.34 * (0.5 + 0.5 * np.cos(self.path - 2 * a)) ** 6 - 0.15
         elif self.name == "radiating":
             gain = 0.72 * (0.5 + 0.5 * np.cos(self.path - 3 * a)) ** 3 - 0.27
         else:

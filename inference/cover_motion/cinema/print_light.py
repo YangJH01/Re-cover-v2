@@ -96,6 +96,10 @@ def hard_surface(s, regions, strength, proposed):
             "texture-glide",
         ):
             return Sheen(s, strength)
+    # A supporting wall and floor may frame a moving paint layer. Defer to
+    # the filament detector before assigning a rigid architectural surface.
+    if s.intent == "drip" and find(regions, "dripping drop drip paint ink"):
+        return None
     if proposed.name in ("paper-motion", "texture-glide", "floating-lights"):
         walls = find(regions, "step stair railing balcony floor building roof wall")
         if len(walls) >= 2 and max(s.peak("sky"), s.peak("water")) > 0.21:

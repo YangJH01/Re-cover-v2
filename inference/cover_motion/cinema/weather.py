@@ -90,10 +90,27 @@ def translate(field, p):
 class WeatherScene(Scene):
     """Large air masses travel past the horizon; anchored foliage bends in gusts."""
 
-    def __init__(self, s, strength, regions, kind):
+    def __init__(self, s, strength, regions, kind, *, preserve_lines=False):
         super().__init__(s.image, strength, kind, print_strokes(s))
         u = self.unit
         fixed, free = envelopes(s, regions)
+        if preserve_lines:
+            gray = cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)
+            edges = cv2.Canny(gray, 48, 111)
+            lines = cv2.HoughLinesP(
+                edges,
+                1,
+                np.pi / 360,
+                threshold=max(14, round(44 * u)),
+                minLineLength=max(12, round(55 * u)),
+                maxLineGap=max(2, round(6 * u)),
+            )
+            if lines is not None:
+                strokes = np.zeros_like(gray)
+                for x, y, a, b in lines.reshape(-1, 4):
+                    cv2.line(strokes, (x, y), (a, b), 1, max(2, round(4 * u)))
+                fixed = np.maximum(fixed, strokes)
+                free *= smooth(cv2.distanceTransform(1 - strokes, cv2.DIST_L2, 5), u, 27 * u)
         self.fixed = fixed
         if kind != "moving-mist":
             self.guard = np.maximum(self.guard, blur(fixed, max(1, 3 * u)))
@@ -164,6 +181,10 @@ class WeatherScene(Scene):
             "air": self.haze,
         }
         self.back = s.image.astype(np.float32)
+        self.painted = None
+        if preserve_lines and not mist:
+            self.painted = (1 - smooth(self.back.min(2), 206, 246)) * (0.35 + 0.65 * s.color)
+            self.control = np.maximum(self.control, self.painted * 0.36)
         self.direction = (
             1.0 if np.mean(s.motion[:, : self.w // 2]) > np.mean(s.motion[:, self.w // 2 :]) else -1.0
         )
@@ -216,4 +237,8 @@ class WeatherScene(Scene):
         stripe = np.clip(0.5 + 0.5 * np.sin(self.angles - a + 0.35 * gust), 0, 1)
         glow = self.canopy * (0.026 * stripe + 0.052 * stripe**10) * self.strength
         rgb += (255 - rgb) * glow[..., None] * self.warm
+        if self.painted is not None:
+            sun = self.painted * self.strength * (0.54 * np.sin(self.angles - a) + 0.33 * dapple)
+            rgb *= (1 + 0.17 * sun)[..., None]
+            rgb += (255 - rgb) * (0.19 * np.maximum(sun, 0))[..., None] * self.warm
         return rgb
