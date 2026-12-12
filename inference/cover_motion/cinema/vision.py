@@ -33,6 +33,7 @@ MOTIONS = [
     ["star", "Follow a shooting star, light streak, beam or luminous orbit."],
     ["life", "Move a living subject, its limbs, ears or wings."],
 ]
+CHOICES = tuple(m[0] for m in MOTIONS)
 
 
 def option_scores(processor, model, image):

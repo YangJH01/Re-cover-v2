@@ -34,6 +34,7 @@ class Direction(Signals):
     def __init__(self, image, prediction, materials, detected, evidence):
         super().__init__(image, prediction, materials, detected, evidence)
         self.intent = ""
+        self.student = False
         if evidence.response is None:
             self.persistence = np.full(image.shape[:2], 0.18, np.float32)
             self.energy = self.persistence
@@ -143,7 +144,9 @@ def direct(s, regions, strength, fill):
         "wind-hair",
     ):
         return enrich(scene, s, regions, fill)
-    if s.intent == "flame" and find(regions, "candle wick"):
+    if (s.intent == "flame" and find(regions, "candle wick")) or (
+        s.student and any(r.label == "vertical flame" for r in regions)
+    ):
         sources = []
         for part in find(regions, "flame fire"):
             mask = part.mask
@@ -155,7 +158,11 @@ def direct(s, regions, strength, fill):
             sources.append((mask, box))
         if sources:
             return FlameScene(s, strength, sources, candle=True)
-    if scene.name == "tide" and isinstance(scene, TideScene) and s.intent == "water":
+    if (
+        scene.name == "tide"
+        and isinstance(scene, TideScene)
+        and (s.intent == "water" or s.student and s.peak("water") > 0.55)
+    ):
         for boat in find(regions, "ship boat sailboat kayak canoe"):
             if boat.quality < 0.68 or not 0.002 < boat.mask.mean() < 0.20:
                 continue
@@ -173,6 +180,14 @@ def direct(s, regions, strength, fill):
         rings = [circle for circle in circle_evidence(s.image) if circle[-1] >= 5 and circle[0] >= 1.21]
         if rings:
             return WheelScene(s, strength, rings[0], regions)
+    if (
+        s.student
+        and s.score("rain") > 0.73
+        and s.peak("water") > 0.33
+        and find(regions, "sky cloud")
+        and find(regions, "water")
+    ):
+        return Shower(s, strength)
     if scene.name == "rising-smoke" and not find(regions, "raindrop rain"):
         return scene
     if scene.name == "feather" and not find(regions, "smoke vapor mist"):
@@ -309,6 +324,7 @@ def compose(
     if not materials:
         raise ValueError("Cinema requires material maps")
     s = Direction(image, prediction, materials, text, evidence)
+    s.student = bool(advice and advice.get("source") == "student" and evidence.actors)
     s.intent = advice["motion"] if advice else ""
     scene = direct(s, regions, strength, fill)
     if advice:

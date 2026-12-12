@@ -128,7 +128,9 @@ class WheelScene(Scene):
     def __init__(self, s, strength, circle, regions=()):
         super().__init__(s.image, strength, "dial", s.guard)
         score, cx, cy, r, count = circle
-        self.fixed = crosses_rim(regions, circle)
+        # A low-resolution student mask cannot certify that a single
+        # circular boundary is free of intersecting foreground shapes.
+        self.fixed = crosses_rim(regions, circle) or (getattr(s, "student", False) and count < 4)
         spin = not self.fixed and count >= 5 and r > 0.28 * min(self.h, self.w)
         clear = False
         if spin:
@@ -472,8 +474,8 @@ class RadianceScene(Scene):
                 for item in find(parts, "geometric star polygon diagram")
                 if 0.02 < item.mask.mean() < 0.57
             ]
-            if shapes and s.score("line") > 0.40:
-                support = cv2.dilate(union(shapes), kernel(5 * u))
+            if (shapes or getattr(s, "student", False)) and s.score("line") > 0.40:
+                support = cv2.dilate(union(shapes), kernel(5 * u)) if shapes else np.ones_like(mask)
                 local = np.abs(rgb - blur(rgb, max(1, 2.4 * u))).max(2)
                 thin = (local > 11).astype(np.uint8) & support
                 if thin.mean() > 0.003 and thin.sum() < 0.42 * support.sum():

@@ -103,12 +103,27 @@ python -m inference.cover_motion cover.jpg --model studio-model --cinema vision-
 
 - `--cinema`는 Studio 동작 선택과 레이어를 사용한다. `--no-layers`, `--motion-only`와 함께 쓸 수 없다. `--compact`는 기존 장면 분류기의 계산 범위만 바꾼다.
 - ONNX 본체는 CPU에서 실행한다. Cinema의 시각 모델은 첫 번째 CUDA 장치를 사용하고 준비된 인스턴스를 배치의 모든 입력에서 재사용한다. 결과의 `device`와 `cinema.device`는 각각 이 두 경로를 가리킨다. `peak_mib`는 PyTorch의 최대 할당량이며 장치 전체 메모리 소비는 더 클 수 있다.
-- 기본 가중치 정밀도는 BF16이다. 선택적으로 `python -m pip install bitsandbytes==0.51.0`을 실행한 뒤 `--low-memory`를 지정하면 언어 모델 일부에 NF4 양자화를 적용한다. 제안하는 물체와 동작이 달라질 수 있다. GPU 없는 환경은 기존 `--studio`를 사용한다.
+- 기본 가중치 정밀도는 BF16이다. 선택적으로 `python -m pip install bitsandbytes==0.51.0`을 실행한 뒤 `--low-memory`를 지정하면 언어 모델 일부에 NF4 양자화를 적용한다. 제안하는 물체와 동작이 달라질 수 있다. GPU가 없는 환경에서는 `--studio` 또는 아래의 `--student`를 사용한다.
 - 물체 제안은 정규화 좌표·허용된 동작·문자열 길이·개수를 확인한다. 상자에 잘 맞는 분할 후보를 고르고 불안정한 결과는 버린다. 전체 동작을 두 번 물어 선택지를 뒤집어도 선택이 유지되는지 본다. 답이 같아도 형태와 소재를 별도로 확인한다. `studio.regions`와 `studio.advice`는 후보이고 실제 선택은 `subject`다.
 - `--save-maps`의 `regions`는 고정할 대상을 포함한 분할 후보의 합집합이다. `persistence`는 방향 지속성, `relative_motion`은 위치 변화의 상대 비중이다. 두 값은 실제 이동 픽셀 수나 방향의 부호를 나타내지 않는다. `applied`와 `guard`로 실제 합성 가중치와 보호 범위를 구분할 수 있다.
 - `CoverAnimator.animate(..., progress=callback)`은 해당 단계가 시작될 때 `predict`, `locate`, `segment`, `compose`, `render` 중 실행하는 단계의 이름을 전달한다. 처리 시간은 같은 프로세스에서 모델 준비, 예측, 장면 결정, 인코딩을 구분해 측정한다. 분석 지도 저장은 `total_s`에서 제외한다.
 
 **알아둘 한계**　정지 이미지 한 장으로 원작자의 연출 의도를 확정할 수 없다. 배경 복원은 관측하지 못한 픽셀의 추정이다. 잘린 물체, 여러 겹의 작은 활자, 추상화는 동작이 약하거나 잘못된 효과가 선택될 수 있다. 사용 전에는 각 모델과 원화의 사용 조건을 확인한다.
+
+## CPU에서 물체 위치와 동작을 함께 예측하기
+
+`--student`는 같은 이미지 인코더에서 장면의 동작 후보, 물체별 영역과 세부 부위의 점수를 읽는다. 매 프레임 신경망을 호출하지 않는다. 정밀판의 외부 시각·언어 모델이나 SAM 2, CUDA 없이도 실행할 수 있다. 학습한 가중치는 포함하지 않는다.
+
+```powershell
+python -m pip install -r inference/cover_motion/requirements-lite.txt
+python -m inference.cover_motion my-cover.jpg --model student-onnx --student --out outputs/student --size 640 --seconds 6 --fps 24 --frame-workers 4 --save-maps
+```
+
+- 학습 환경에서는 기존 Studio 체크포인트에 아래 헤드를 추가하고 `python -m inference.cover_motion.export student-torch student-onnx --bits 8`로 내보낸다. ONNX의 출력 채널 이름과 순서는 모델 메타데이터에 기록된다. 원본 인코더와 채널 순서가 다른 체크포인트는 사용할 수 없다.
+- [choice.safetensors](cinema/choice.py)는 필수다. 패치 평균을 정규화해 14개 후보 점수를 구한다. 같은 원화를 두 순서로 물은 교사의 분포를 평균하고, 1순위가 안정적이지 않은 예시는 교차 엔트로피의 가중치를 줄인다. 학생의 최댓값이 0.75 미만이면 전역 추천을 보류한다.
+- [actors.safetensors](cinema/actor.py)는 위치 추정에 사용한다. 서로 겹칠 수 있는 16개 부위와 5개 동작 종류를 패치별로 학습한다. 일부 영역만 교사가 선택하므로 표시되지 않은 종류의 손실을 낮춘다. 실제 영상에서 측정한 움직임의 크기와 선택 가능성을 따로 처리한다.
+- `details.safetensors`는 부위별 특징 평균과 공통의 공분산으로 학습한 15개 선형 분류기다. 예를 들어 동물과 날개의 특징이 같은 곳에 있는지, 한 동물의 가는 끝이 배경과 분리되는지 확인한다. 드문 물체는 비슷한 재질이나 형태와 혼동할 수 있다. 이 헤드는 `actors.safetensors`를 함께 사용한다.
+- `--save-maps`에 `choices`, `actor_*`, `part_*`가 추가된다. `choices`는 추천 분포이고 `actor_*`는 독립적인 영역 점수다. `part_*`는 음수도 가능한 표준화된 반응이다. [합성기에 넘긴 후보](cinema/student.py)의 점수는 SAM의 추정 IoU와 비교할 수 없다. 문자·접촉·경계 조건으로 최종 연출이 달라진다. `--student`와 `--cinema`는 동시에 선택할 수 없다.
 
 ## 움직임 학습
 

@@ -16,6 +16,9 @@ class Evidence:
     source: str = "base"
     depth: np.ndarray | None = None
     response: np.ndarray | None = None
+    choices: np.ndarray | None = None
+    actors: dict[str, np.ndarray] = field(default_factory=dict)
+    details: dict[str, np.ndarray] = field(default_factory=dict)
 
     def set_depth(self, raw):
         """Relative inverse depth, with image-dependent extremes trimmed. Nearer is brighter."""

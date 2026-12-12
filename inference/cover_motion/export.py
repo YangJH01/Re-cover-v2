@@ -11,6 +11,10 @@ import torch
 from torch.nn import functional as F
 
 from .activity import load_activity
+from .cinema.actor import load_actors, load_details
+from .cinema.choice import load_choice
+from .cinema.roles import DETAILS, ROLES
+from .cinema.vision import CHOICES
 from .depth import load_depth
 from .encoder import PatchEncoder
 from .head import load_head
@@ -50,10 +54,23 @@ class Graph(torch.nn.Module):
         self.depth = load_depth(path, "cpu") if path.is_file() else None
         if self.surface is not None and self.material is None:
             raise ValueError("Studio requires the base material head")
+        path = source / "choice.safetensors"
+        self.choice = load_choice(path, "cpu") if path.is_file() else None
+        if self.choice is not None and self.surface is None:
+            raise ValueError("Motion choices require surface predictions")
+        path = source / "actors.safetensors"
+        self.actors = load_actors(path, "cpu") if path.is_file() else None
+        if self.actors is not None and self.choice is None:
+            raise ValueError("Object proposals require motion choices")
+        path = source / "details.safetensors"
+        self.details = load_details(path, "cpu") if path.is_file() else None
+        if self.details is not None and self.actors is None:
+            raise ValueError("Part detectors require actor predictions")
 
     def forward(self, pixels):
         multi = any(
-            net is not None and net.channels == 768 for net in (self.head, self.activity, self.surface)
+            net is not None and net.channels == 768
+            for net in (self.head, self.activity, self.surface, self.choice)
         )
         output = self.encoder(pixels, output_hidden_states=multi or self.depth is not None)
         height, width = pixels.shape[-2:]
@@ -82,6 +99,14 @@ class Graph(torch.nn.Module):
             result.append(self.depth(output.hidden_states, h, w))
         if self.response is not None:
             result.append(self.response(spatial, pixels).sigmoid())
+        if self.choice is not None:
+            result.append(self.choice(spatial))
+        if self.actors is not None:
+            maps = self.actors(features)
+            result.append(maps.transpose(1, 2).reshape(1, len(ROLES), h, w))
+        if self.details is not None:
+            maps = self.details(features)
+            result.append(maps.transpose(1, 2).reshape(1, len(DETAILS), h, w))
         return tuple(result) if len(result) > 1 else result[0]
 
 
@@ -98,8 +123,14 @@ def write_model(source, dest, bits):
         outputs.append("depth")
     if graph.response is not None:
         outputs.append("response")
+    if graph.choice is not None:
+        outputs.append("choices")
+    if graph.actors is not None:
+        outputs.append("actors")
+    if graph.details is not None:
+        outputs.append("details")
     axes = {"pixels": {2: "height", 3: "width"}}
-    axes.update({name: {2: "rows", 3: "cols"} for name in outputs if name != "concepts"})
+    axes.update({name: {2: "rows", 3: "cols"} for name in outputs if name not in ("concepts", "choices")})
     if graph.depth is not None:
         axes["depth"] = {2: "depth_rows", 3: "depth_cols"}
     path = dest / "motion.onnx"
@@ -145,6 +176,9 @@ def write_model(source, dest, bits):
             "activity": "flow,color,cos2,sin2" if graph.activity is not None else "",
             "depth": DEPTH_FORMAT if graph.depth is not None else "",
             "response": RESPONSE_CHANNELS if graph.response is not None else "",
+            "choices": ",".join(CHOICES) if graph.choice is not None else "",
+            "actors": ",".join(ROLES) if graph.actors is not None else "",
+            "details": ",".join(DETAILS) if graph.details is not None else "",
         },
     )
     onnx.checker.check_model(model)

@@ -10,6 +10,14 @@ import numpy as np
 
 from inference.cover_motion.activity import DynamicsHead, load_activity, save_activity
 from inference.cover_motion.animate import CoverAnimator
+from inference.cover_motion.cinema.actor import (
+    ActorHead,
+    load_actors,
+    load_details,
+    save_actors,
+    save_details,
+)
+from inference.cover_motion.cinema.choice import ChoiceHead, load_choice, save_choice
 from inference.cover_motion.cinema.director import Direction, compose
 from inference.cover_motion.cinema.garment import garment
 from inference.cover_motion.cinema.graphics import WheelScene, light_source
@@ -22,10 +30,12 @@ from inference.cover_motion.cinema.grounding import (
 from inference.cover_motion.cinema.matting import Inpaint, matte, narrow_part
 from inference.cover_motion.cinema.objects import over
 from inference.cover_motion.cinema.print_light import caption_margin, hard_surface
+from inference.cover_motion.cinema.roles import DETAILS, ROLES
 from inference.cover_motion.cinema.select import animal_scene, object_scene
 from inference.cover_motion.cinema.shore import crest_angle
 from inference.cover_motion.cinema.silhouette import SilhouetteScene, StreamerScene
-from inference.cover_motion.cinema.vision import agreement
+from inference.cover_motion.cinema.student import component_at, motion_hint, proposal_regions, wing_surface
+from inference.cover_motion.cinema.vision import CHOICES, agreement
 from inference.cover_motion.cinema.weather import envelopes
 from inference.cover_motion.evidence import Evidence
 from inference.cover_motion.studio.water import TideScene
@@ -33,6 +43,84 @@ from inference.tests.test_studio import blank
 
 
 class RegionTests(unittest.TestCase):
+    def test_mask_can_contain_a_second_object_that_must_not_move(self):
+        mask = np.zeros((96, 192), np.uint8)
+        cv2.circle(mask, (48, 40), 36, 1, -1)
+        cv2.ellipse(mask, (136, 66), (28, 12), 0, 0, 360, 1, -1)
+        support = np.zeros_like(mask, dtype=np.float32)
+        support[52:82, 95:178] = 9
+        region = component_at(mask, support)
+        self.assertFalse(region[:, :90].any())
+        self.assertEqual(region.sum(), mask[:, 90:].sum())
+
+    def test_tip_can_extend_beyond_a_high_response_without_eroding_the_body(self):
+        mask = np.zeros((112, 134), np.uint8)
+        mask[52:94, 16:78] = 1
+        mask[33:58, 63:130] = 1
+        score = np.zeros_like(mask, np.float32)
+        score[34:58, 72:118] = 9.5
+        score[33:58, 118:130] = 5
+        result = wing_surface(mask, score, 9.5)
+        self.assertTrue(result[47, 127])
+        self.assertFalse(result[62, 67])
+        self.assertFalse(np.any(result & (1 - mask)))
+
+    def test_detail_head_has_signed_scores_and_its_own_format(self):
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp, torch.inference_mode():
+            p = Path(tmp) / "details.safetensors"
+            bias = torch.linspace(-2, 4, len(DETAILS))
+            save_details(torch.zeros(len(DETAILS), 768), bias, p)
+            model = load_details(p, "cpu")
+            torch.testing.assert_close(model(torch.zeros(3, 768))[0], bias)
+            with self.assertRaisesRegex(ValueError, "motion choice"):
+                load_choice(p, "cpu")
+
+    def test_student_abstains_on_ambiguous_or_malformed_choice_scores(self):
+        scores = np.zeros(len(CHOICES), np.float32)
+        scores[:2] = 0.51, 0.49
+        self.assertEqual(motion_hint(scores)["motion"], "")
+        scores[:2] = 0.19, 0.81
+        self.assertEqual(motion_hint(scores)["motion"], CHOICES[1])
+        for bad in (None, scores[:-1], scores * 2, scores - 1, scores * np.nan):
+            with self.assertRaisesRegex(ValueError, "choice scores"):
+                motion_hint(bad)
+
+    def test_student_motion_and_region_checkpoints_cannot_be_interchanged(self):
+        import torch
+
+        with tempfile.TemporaryDirectory() as root, torch.inference_mode():
+            path = Path(root) / "tiny.safetensors"
+            save_choice([ChoiceHead(), ChoiceHead()], path)
+            choice = load_choice(path, "cpu")
+            out = choice(torch.zeros(1, 768, 7, 8))
+            self.assertEqual(tuple(out.shape), (1, len(CHOICES)))
+            self.assertAlmostEqual(out.sum().item(), 1.0, places=5)
+            with self.assertRaisesRegex(ValueError, "object mask"):
+                load_actors(path, "cpu")
+            save_actors([ActorHead(context=True)], path)
+            areas = load_actors(path, "cpu")(torch.zeros(1, 56, 768))
+            self.assertEqual(tuple(areas.shape), (1, 56, len(ROLES)))
+            with self.assertRaisesRegex(ValueError, "motion choice"):
+                load_choice(path, "cpu")
+
+    def test_student_region_scaling_and_rejects_corrupt_maps(self):
+        image = np.zeros((168, 280, 3), np.uint8)
+        text = np.zeros(image.shape[:2], np.float32)
+        signals = Evidence(actors={k: np.zeros((12, 20), np.float32) for k in ROLES})
+        signals.actors["water"][7:, 4:15] = 0.72
+        self.assertEqual(proposal_regions(image, signals, "", text), [])
+        selected = proposal_regions(image, signals, "water", text)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0].mask.shape, text.shape)
+        self.assertEqual(selected[0].label, "water")
+        self.assertLess(selected[0].mask[:80].sum(), 1)
+        self.assertTrue(selected[0].mask[125, 110])
+        signals.actors["leaf"][3, 3] = np.nan
+        with self.assertRaisesRegex(ValueError, "finite actor"):
+            proposal_regions(image, signals, "", text)
+
     def test_both_prompt_orders_must_agree_above_the_threshold(self):
         first = {"flow": 0.84, "spin": 0.16}
         second = {"spin": 0.26, "flow": 0.74}

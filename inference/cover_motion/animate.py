@@ -35,6 +35,7 @@ class CoverAnimator:
         motion_only=False,
         cinema=None,
         low_memory=False,
+        student=False,
     ):
         self.guard = TextGuard(model / "ppocr.onnx") if (model / "ppocr.onnx").is_file() else None
         self._lite = None
@@ -43,11 +44,16 @@ class CoverAnimator:
         self._context = None
         self.motion_only = motion_only
         self.cinema = None
+        self.student = student
+        if student and (cinema is not None or motion_only):
+            raise ValueError("Use the student with materials and without the Cinema vision model")
         if low_memory and cinema is None:
             raise ValueError("Low memory vision requires Cinema mode")
         if cinema is not None and motion_only:
             raise ValueError("Cinema requires material maps")
         self._load_predictor(model, device, encoder, motion_only)
+        if student and not (self._lite.with_choice if self._lite is not None else self.choice is not None):
+            raise ValueError("The student requires an exported motion choice head")
         if cinema is not None:
             if not (self._lite.with_materials if self._lite is not None else self.material is not None):
                 raise ValueError("Cinema requires material maps")
@@ -89,6 +95,9 @@ class CoverAnimator:
             self.material = load_material(model / "material.safetensors", self.device)
         self.activity = None
         self.response = None
+        self.choice = None
+        self.actors = None
+        self.details = None
         self.surface = None
         self.depth = None
         if (
@@ -103,6 +112,18 @@ class CoverAnimator:
                 self.response = load_activity(model / "response.safetensors", self.device, response=True)
         if (model / "surface.safetensors").is_file() and self.material is not None:
             self.surface = load_surface(model / "surface.safetensors", self.device)
+        if self.student and self.surface is not None and (model / "choice.safetensors").is_file():
+            from .cinema.choice import load_choice
+
+            self.choice = load_choice(model / "choice.safetensors", self.device)
+            if (model / "actors.safetensors").is_file():
+                from .cinema.actor import load_actors
+
+                self.actors = load_actors(model / "actors.safetensors", self.device)
+                if (model / "details.safetensors").is_file():
+                    from .cinema.actor import load_details
+
+                    self.details = load_details(model / "details.safetensors", self.device)
         if (model / "depth.safetensors").is_file() and self.material is not None:
             from .depth import load_depth
 
@@ -118,7 +139,9 @@ class CoverAnimator:
         use_vision = studio and context and not self.motion_only and self.context_path.is_file()
         compact = studio and not use_vision
         if self._lite is not None:
-            output, materials, evidence = self._lite.analyze(image, studio, compact=compact)
+            output, materials, evidence = self._lite.analyze(
+                image, studio, compact=compact, student=self.student
+            )
         else:
             output, materials, evidence = self._predict_torch(image, studio, compact)
         if use_vision:
@@ -145,6 +168,7 @@ class CoverAnimator:
                             (self.head, self.budget),
                             (activity, 576),
                             (surface, detail),
+                            (self.choice, detail),
                         )
                     )
                     grid = grid_size(image.size, budget)
@@ -174,6 +198,20 @@ class CoverAnimator:
                 maps = regions[0].T.sigmoid().reshape(-1, *features.shape[1:]).cpu().numpy()
                 evidence.surfaces = dict(zip(SURFACES, maps, strict=True))
                 evidence.set_context(score[0].cpu().numpy() * 3 - 12, "student")
+                if self.choice is not None:
+                    evidence.choices = self.choice(features[None])[0].cpu().numpy()
+                if self.actors is not None:
+                    from .cinema.roles import ROLES
+
+                    areas = self.actors(features.flatten(1).T[None])[0]
+                    maps = areas.T.reshape(-1, *features.shape[1:]).cpu().numpy()
+                    evidence.actors = dict(zip(ROLES, maps, strict=True))
+                if self.details is not None:
+                    from .cinema.roles import DETAILS
+
+                    pieces = self.details(features.flatten(1).T)
+                    maps = pieces.T.reshape(-1, *features.shape[1:]).cpu().numpy()
+                    evidence.details = dict(zip(DETAILS, maps, strict=True))
             return output, materials, evidence
 
     def animate(
@@ -200,7 +238,7 @@ class CoverAnimator:
             raise ValueError("strength must be in [0, 2]")
         if source.resolve() == dest.resolve():
             raise ValueError("Input and output must be distinct")
-        studio = studio or self.cinema is not None
+        studio = studio or self.cinema is not None or self.student
         cuda_device = "cuda:0" if self.cinema is not None else self.device
         if self._cuda is not None:
             self._cuda.reset_peak_memory_stats(cuda_device)
@@ -256,6 +294,12 @@ class CoverAnimator:
                     "choice_s": t3 - t2,
                     "compose_s": perf_counter() - t3,
                 }
+            elif self.student:
+                from .cinema.student import build_student
+
+                if progress:
+                    progress("compose")
+                loop = build_student(working, output, materials, text, strength, evidence)
             else:
                 if progress:
                     progress("compose")
@@ -285,6 +329,10 @@ class CoverAnimator:
                     maps["activity"] = evidence.activity
                 if evidence.response is not None:
                     maps["response"] = evidence.response
+                if self.student:
+                    maps["choices"] = evidence.choices
+                    maps.update({"actor_" + k: v for k, v in evidence.actors.items()})
+                    maps.update({"part_" + k: v for k, v in evidence.details.items()})
                 maps.update({"material_" + k: v for k, v in evidence.surfaces.items()})
                 maps.update({"score_" + k: v for k, v in evidence.concepts.items()})
             else:
@@ -374,11 +422,17 @@ def main():
         action="store_true",
         help="Use the distilled scene estimate without the optional vision tower",
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--cinema",
         type=Path,
         metavar="DIRECTORY",
         help="Use local visual grounding and segmented layers (implies --studio)",
+    )
+    modes.add_argument(
+        "--student",
+        action="store_true",
+        help="Use the distilled motion choice head and Cinema renderer without a vision generator (implies --studio)",
     )
     parser.add_argument(
         "--low-memory",
@@ -388,7 +442,7 @@ def main():
     args = parser.parse_args()
     if args.low_memory and not args.cinema:
         parser.error("--low-memory requires --cinema")
-    if (args.studio or args.cinema) and (args.motion_only or args.no_layers):
+    if (args.studio or args.cinema or args.student) and (args.motion_only or args.no_layers):
         parser.error("--studio requires materials and layers")
     if len({p.stem.casefold() for p in args.images}) != len(args.images):
         parser.error("Use distinct filename stems for a batch")
@@ -400,6 +454,7 @@ def main():
         motion_only=args.motion_only,
         cinema=args.cinema,
         low_memory=args.low_memory,
+        student=args.student,
     )
     print(json.dumps({"load_s": perf_counter() - start}), flush=True)
     for path in args.images:

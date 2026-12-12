@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .cinema.roles import DETAILS, ROLES
+from .cinema.vision import CHOICES
 from .evidence import Evidence
 from .inputs import (
     CONCEPTS,
@@ -49,6 +51,12 @@ class LitePredictor:
             or meta.get("depth", "") not in ("", DEPTH_FORMAT)
             or meta.get("response", "") not in ("", RESPONSE_CHANNELS)
             or (meta.get("response") and not meta.get("activity"))
+            or meta.get("choices", "") not in ("", ",".join(CHOICES))
+            or (meta.get("choices") and not meta.get("surfaces"))
+            or meta.get("actors", "") not in ("", ",".join(ROLES))
+            or (meta.get("actors") and not meta.get("choices"))
+            or meta.get("details", "") not in ("", ",".join(DETAILS))
+            or (meta.get("details") and not meta.get("actors"))
             or bool(meta.get("surfaces")) != bool(meta.get("concepts"))
         ):
             raise ValueError("Unexpected studio channels")
@@ -56,6 +64,9 @@ class LitePredictor:
         self.with_activity = bool(meta.get("activity")) and not motion_only
         self.with_depth = bool(meta.get("depth")) and self.with_materials
         self.with_response = bool(meta.get("response")) and self.with_activity
+        self.with_choice = bool(meta.get("choices")) and self.with_surfaces
+        self.with_actors = bool(meta.get("actors")) and self.with_choice
+        self.with_details = bool(meta.get("details")) and self.with_actors
         self.run_options = ort.RunOptions()
         self.run_options.only_execute_path_to_fetches = True
 
@@ -63,7 +74,7 @@ class LitePredictor:
         output, materials, _ = self.analyze(image, studio=False)
         return output, materials
 
-    def analyze(self, image, studio=True, *, compact=False):
+    def analyze(self, image, studio=True, *, compact=False, student=False):
         detail = 576 if compact and studio and self.with_surfaces else 1296
         queries = {self.budget: ["controls"]}
         if self.with_materials:
@@ -76,13 +87,25 @@ class LitePredictor:
             queries[detail].extend(["surfaces", "concepts"])
         if studio and self.with_depth:
             queries[detail].append("depth")
+        if studio and student and self.with_choice:
+            queries[detail].append("choices")
+        if studio and student and self.with_actors:
+            queries[detail].append("actors")
+        if studio and student and self.with_details:
+            queries[detail].append("details")
         result = {}
         for budget, names in queries.items():
             values = self.session.run(names, inputs(image, budget), self.run_options)
             result.update((k, v[0]) for k, v in zip(names, values, strict=True))
-        evidence = Evidence(activity=result.get("activity"), response=result.get("response"))
+        evidence = Evidence(
+            activity=result.get("activity"), response=result.get("response"), choices=result.get("choices")
+        )
         if "depth" in result:
             evidence.set_depth(result["depth"][0])
+        if "actors" in result:
+            evidence.actors = dict(zip(ROLES, result["actors"], strict=True))
+        if "details" in result:
+            evidence.details = dict(zip(DETAILS, result["details"], strict=True))
         if "surfaces" in result:
             evidence.surfaces = dict(zip(SURFACES, result["surfaces"], strict=True))
             evidence.set_context(result["concepts"], "student")
