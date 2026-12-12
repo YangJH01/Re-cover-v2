@@ -50,6 +50,34 @@
 
 ---
 
+## CPU로 새 표지 만들기
+
+별도 모델 디렉터리가 있으면 CPU 모드를 사용할 수 있습니다. 이미지 한 장에서 움직일 위치와 부위를 추정해 비율을 유지한 6초짜리 H.264 영상으로 만듭니다. 이 경로는 ComfyUI 서버, 워크플로 파일, CUDA를 사용하지 않습니다. 기존 설정으로 실행하면 아래의 ComfyUI 방식이 유지됩니다.
+
+### 준비
+
+- Python 3.11과 Node.js를 사용합니다. [추론 문서](inference/cover_motion/README.md)의 Student로 내보낸 `motion.onnx`가 필요합니다. `scene.onnx`와 `ppocr.onnx`도 함께 두면 장면과 작은 글씨를 판별합니다. 학습 데이터, 표지, 실행용 가중치는 저장소에 포함하지 않습니다.
+- 다음은 저장소 루트에서 시작하는 PowerShell 예입니다. 설치한 패키지와 모델만으로 내 표지와 내 음악 파일을 사용할 수 있습니다. 외부 곡 검색은 네트워크가 필요합니다.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt -r inference/cover_motion/requirements-lite.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+$env:COVER_MOTION_MODEL = "weights/student"
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000
+```
+
+[로컬 플레이어](http://127.0.0.1:8000/player/)에서 **내 표지 열기**를 누릅니다. JPEG, PNG 또는 WebP 정지 이미지 한 장을 받습니다. 파일 크기는 최대 12MiB, 해상도는 1,600만 화소 이하, 가로세로 비율은 1:4~4:1입니다. **내 음악 듣기**는 브라우저에서만 파일을 엽니다. 표지를 처리하는 동안에도 곡을 재생할 수 있습니다. 검색에 사용되는 앨범 이미지와 음원의 이용 범위를 확인하세요. [iTunes Search API 안내](https://performance-partners.apple.com/search-api)
+
+### 동작과 한계
+
+- `GET /`의 `engine`이 `student`일 때 `POST /api/v1/renders/upload?title=...`에 이미지 파일을 본문으로 보낼 수 있습니다. `Content-Type`은 이미지 형식과 일치시킵니다. 기존 곡 검색과 렌더 요청도 지원합니다. CPU 모드가 URL로 가져오는 이미지는 검색 공급자의 HTTPS 이미지 호스트로 한정됩니다.
+- 요청마다 ID를 발급합니다. 같은 입력과 버전이 처리 중이면 `joined`가 참이고, 완성본을 재사용하면 `cache_hit`가 참입니다. 상태는 응답의 `poll_url`로 조회합니다. 같은 그림을 사용해도 트랙 정보는 요청별로 관리합니다.
+- CPU 모드는 방향을 보정한 RGB 그림, 모델·추론 코드와 프리셋을 캐시 키에 반영합니다. 파일을 재사용할 때 영상과 썸네일의 SHA-256을 확인합니다. 진행률은 분석, 프레임 전달 수, 결과 저장 단계로 계산합니다. MP4 확인과 메타데이터 저장이 끝나야 100% 완료입니다.
+- 생성 한 건은 별도 프로세스에서 동작합니다. CPU 모드의 `RENDER_TIMEOUT_SEC` 기본값은 60초이며 대기열에서 기다리는 시간은 별도입니다. 재시작으로 중단된 작업은 실패 처리하고 새 요청을 받습니다.
+- CPU 모드의 기본 데이터 위치는 `outputs/cover-player`입니다. `RENDER_DATA_DIR`로 변경할 수 있습니다. 최근 기록 삭제 후에도 이미지와 영상은 남습니다. 동일한 서버 프로세스의 작업 대기열 한 개를 전제로 합니다. 인증, 사용자별 접근 제어, 분산 잠금, 보존 기간 정책이 없는 로컬 연구용 앱입니다. 루프백에서만 실행하세요.
+
 ## 프로젝트 소개
 좋아하는 노래를 재생할 때, 앨범아트도 음악처럼 함께 살아 움직일 수 없을까에서 시작한 프로젝트입니다.  
 한 장의 정적인 커버 이미지에 Live2D 스타일의 미세한 움직임을 더해, "듣는 경험"을 "보는 경험"으로 확장하는 것을 목표로 했습니다.

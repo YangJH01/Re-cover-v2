@@ -31,16 +31,21 @@ class Settings:
     render_timeout_sec: int
     polling_interval_sec: int
     estimated_job_sec: int
+    motion_model: Path | None = None
 
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     project_root = Path(__file__).resolve().parents[2]
-    data_dir = project_root / "data"
     env_path = project_root / ".env"
 
     if load_dotenv is not None and env_path.exists():
         load_dotenv(env_path, override=False)
+
+    model = os.getenv("COVER_MOTION_MODEL", "").strip()
+    motion_model = (project_root / Path(model).expanduser()).resolve() if model else None
+    default_data = "outputs/cover-player" if motion_model else "data"
+    data_dir = (project_root / Path(os.getenv("RENDER_DATA_DIR", default_data)).expanduser()).resolve()
 
     comfy_input_dir_raw = os.getenv("COMFY_INPUT_DIR", str(project_root.parent / "ComfyUI" / "input"))
     workflow_file = os.getenv("WORKFLOW_FILE", "(API)Final_workflow.json")
@@ -68,9 +73,10 @@ def get_settings() -> Settings:
         youtube_lookup_top_k=int(os.getenv("YOUTUBE_LOOKUP_TOP_K", "1")),
         youtube_cache_ttl_sec=int(os.getenv("YOUTUBE_CACHE_TTL_SEC", "86400")),
         youtube_cache_max_size=int(os.getenv("YOUTUBE_CACHE_MAX_SIZE", "2000")),
-        workflow_version=os.getenv("WORKFLOW_VERSION", "qwen_enhancer_v1"),
-        render_preset=os.getenv("RENDER_PRESET", "mp4_loop_v1"),
-        render_timeout_sec=int(os.getenv("RENDER_TIMEOUT_SEC", "900")),
+        workflow_version=os.getenv("WORKFLOW_VERSION", "student-v1" if motion_model else "qwen_enhancer_v1"),
+        render_preset=os.getenv("RENDER_PRESET", "student-640-24-144-web" if motion_model else "mp4_loop_v1"),
+        render_timeout_sec=int(os.getenv("RENDER_TIMEOUT_SEC", "60" if motion_model else "900")),
         polling_interval_sec=int(os.getenv("POLLING_INTERVAL_SEC", "3")),
-        estimated_job_sec=int(os.getenv("ESTIMATED_JOB_SEC", "300")),
+        estimated_job_sec=int(os.getenv("ESTIMATED_JOB_SEC", "7" if motion_model else "300")),
+        motion_model=motion_model,
     )

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Optional
+from datetime import UTC, datetime
+from functools import partial
 
 from .config import Settings
 from .schemas import (
@@ -18,8 +18,10 @@ from .schemas import (
     RenderTrackInfo,
 )
 from .services_comfy import ComfyError, ComfyService
+from .services_motion import MotionError, MotionService, normalize_cover
 from .storage import Storage
 
+log = logging.getLogger(__name__)
 
 PHASE_PROGRESS = {
     "queued": 0,
@@ -44,10 +46,10 @@ class JobRecord:
     phase: str
     progress: int
     track: dict[str, str]
-    result: dict[str, Optional[str]]
-    error: dict[str, Optional[str]]
-    cache_key: Optional[str]
-    image_filename: Optional[str]
+    result: dict[str, str | None]
+    error: dict[str, str | None]
+    cache_key: str | None
+    image_filename: str | None
     created_at: str
     updated_at: str
 
@@ -66,16 +68,21 @@ class JobRecord:
 
 
 class RenderQueueService:
-    def __init__(self, settings: Settings, storage: Storage, comfy_service: ComfyService) -> None:
+    def __init__(self, settings: Settings, storage: Storage, renderer: ComfyService | MotionService) -> None:
         self.settings = settings
         self.storage = storage
-        self.comfy_service = comfy_service
+        self.renderer = renderer
+        self.version = renderer.version if isinstance(renderer, MotionService) else settings.workflow_version
+        self.inflight: dict[str, list[str]] = {}
+        self.decode_slots = asyncio.Semaphore(2)
         self.jobs: dict[str, JobRecord] = {}
         self.queue: asyncio.Queue[str] = asyncio.Queue()
         self.lock = asyncio.Lock()
-        self.worker_task: Optional[asyncio.Task[None]] = None
+        self.worker_task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
+        self.inflight.clear()
+        self.queue = asyncio.Queue()
         self._load_existing_jobs()
         self.worker_task = asyncio.create_task(self._worker(), name="render-queue-worker")
 
@@ -88,7 +95,7 @@ class RenderQueueService:
                 pass
 
     def _now(self) -> str:
-        return datetime.now(timezone.utc).isoformat()
+        return datetime.now(UTC).isoformat()
 
     def _load_existing_jobs(self) -> None:
         existing = self.storage.load_jobs()
@@ -106,89 +113,102 @@ class RenderQueueService:
                 self.storage.write_job(job_id, asdict(record))
             self.jobs[job_id] = record
 
-    async def create_job(self, req: RenderCreateRequest) -> RenderCreateResponse:
-        album_bytes, ext = await self.storage.download_album_art(req.album_art_url)
-        content_cache_key = self.storage.compute_cache_key(
-            album_bytes,
-            self.settings.workflow_version,
-            self.settings.render_preset,
-        )
-        cache_key_candidates = [content_cache_key]
-        if req.album_id:
-            legacy_album_cache_key = self.storage.compute_album_identity_cache_key(
-                req.album_id,
-                self.settings.workflow_version,
-                self.settings.render_preset,
+    async def create_job(self, req: RenderCreateRequest, upload: bytes | None = None) -> RenderCreateResponse:
+        if upload is None:
+            data, ext = await self.storage.download_album_art(req.album_art_url)
+        else:
+            if not self.settings.motion_model:
+                raise ValueError("직접 열기는 CPU 모드에서 사용할 수 있어요.")
+            data, ext = upload, ".png"
+        if self.settings.motion_model:
+            async with self.decode_slots:
+                data = await asyncio.to_thread(normalize_cover, data)
+            ext = ".png"
+        key = self.storage.compute_cache_key(data, self.version, self.settings.render_preset)
+        candidates = [key]
+        if req.album_id and self.settings.motion_model is None:
+            legacy = self.storage.compute_album_identity_cache_key(
+                req.album_id, self.version, self.settings.render_preset
             )
-            if legacy_album_cache_key != content_cache_key:
-                cache_key_candidates.append(legacy_album_cache_key)
-
-        cached_key = next((candidate for candidate in cache_key_candidates if self.storage.cache_exists(candidate)), None)
-        if cached_key:
-            cache_key = cached_key
-
-            job_id = str(uuid.uuid4())
-            video_url, thumb_url = self.storage.result_urls(cache_key)
+            if legacy != key:
+                candidates.append(legacy)
+        job_id = str(uuid.uuid4())
+        # A single queue owns admission and publication. A duplicate track keeps
+        # its own metadata and job id but follows the same render and progress.
+        async with self.lock:
+            active = self.inflight.get(key)
+            cached = (
+                None
+                if active
+                else next((item for item in candidates if self.storage.cache_exists(item)), None)
+            )
+            source = None
+            leader = None
+            if cached:
+                key = cached
+                video, thumbnail = self.storage.result_urls(key)
+                status, phase = "completed", "done"
+            else:
+                video = thumbnail = None
+                if active:
+                    leader = self.jobs[active[0]]
+                    source = leader.image_filename
+                    status, phase = leader.status, leader.phase
+                else:
+                    source = self.storage.persist_album_art(data, key, ext)
+                    status, phase = "queued", "queued"
+            track = req.model_dump()
+            if upload is not None:
+                track["album_art_url"] = thumbnail or f"/static/inputs/{source}"
             now = self._now()
             job = JobRecord(
                 job_id=job_id,
-                status="completed",
-                phase="done",
-                progress=100,
-                track={
-                    "track_id": req.track_id,
-                    "title": req.title,
-                    "artist": req.artist,
-                    "album_id": req.album_id,
-                    "album_art_url": req.album_art_url,
-                    "youtube_video_id": req.youtube_video_id,
-                },
-                result={"video_url": video_url, "thumbnail_url": thumb_url, "cache_key": cache_key},
+                status=status,
+                phase=phase,
+                progress=leader.progress if leader else PHASE_PROGRESS[phase],
+                track=track,
+                result={"video_url": video, "thumbnail_url": thumbnail, "cache_key": key},
                 error={"code": None, "message": None},
-                cache_key=cache_key,
-                image_filename=None,
+                cache_key=key,
+                image_filename=source,
                 created_at=now,
                 updated_at=now,
             )
-            async with self.lock:
-                self.jobs[job_id] = job
             self.storage.write_job(job_id, asdict(job))
-            return RenderCreateResponse(job_id=job_id, status="completed", cache_hit=True, poll_url=f"/api/v1/renders/{job_id}")
-
-        cache_key = content_cache_key
-        image_filename = self.storage.persist_album_art(album_bytes, cache_key, ext)
-
-        job_id = str(uuid.uuid4())
-        now = self._now()
-        job = JobRecord(
+            self.jobs[job_id] = job
+            if not cached:
+                self.inflight.setdefault(key, []).append(job_id)
+                if not leader:
+                    self.queue.put_nowait(job_id)
+        return RenderCreateResponse(
             job_id=job_id,
-            status="queued",
-            phase="queued",
-            progress=PHASE_PROGRESS["queued"],
-            track={
-                "track_id": req.track_id,
-                "title": req.title,
-                "artist": req.artist,
-                "album_id": req.album_id,
-                "album_art_url": req.album_art_url,
-                "youtube_video_id": req.youtube_video_id,
-            },
-            result={"video_url": None, "thumbnail_url": None, "cache_key": cache_key},
-            error={"code": None, "message": None},
-            cache_key=cache_key,
-            image_filename=image_filename,
-            created_at=now,
-            updated_at=now,
+            status=job.status,
+            cache_hit=cached is not None,
+            joined=leader is not None,
+            poll_url=f"{self.settings.api_prefix}/renders/{job_id}",
         )
 
-        async with self.lock:
-            self.jobs[job_id] = job
-            await self.queue.put(job_id)
-        self.storage.write_job(job_id, asdict(job))
+    def _publish(self, job: JobRecord):
+        group = self.inflight.get(job.cache_key or "", [job.job_id])
+        terminal = job.status in {"completed", "failed"}
+        if terminal:
+            self.inflight.pop(job.cache_key or "", None)
+        for job_id in group:
+            target = self.jobs[job_id]
+            if target is not job:
+                target.status, target.phase, target.progress = job.status, job.phase, job.progress
+                target.result, target.error = job.result.copy(), job.error.copy()
+                target.updated_at = job.updated_at
+            # All live clients observe the same counters. On restart the existing
+            # recovery path fails either queued or processing records.
+            if terminal or target is job:
+                try:
+                    self.storage.write_job(job_id, asdict(target))
+                except OSError:
+                    # In particular, never kill the only worker while reporting a disk-full error.
+                    log.exception("Failed to persist render job %s", job_id)
 
-        return RenderCreateResponse(job_id=job_id, status="queued", cache_hit=False, poll_url=f"/api/v1/renders/{job_id}")
-
-    async def get_job(self, job_id: str) -> Optional[RenderStatusResponse]:
+    async def get_job(self, job_id: str) -> RenderStatusResponse | None:
         async with self.lock:
             job = self.jobs.get(job_id)
             if not job:
@@ -211,7 +231,10 @@ class RenderQueueService:
             filtered = [record for record in records if record.status == "completed"]
 
         def sort_key(record: JobRecord) -> tuple[float, float]:
-            return (self._parse_iso_timestamp(record.updated_at), self._parse_iso_timestamp(record.created_at))
+            return (
+                self._parse_iso_timestamp(record.updated_at),
+                self._parse_iso_timestamp(record.created_at),
+            )
 
         filtered.sort(key=sort_key, reverse=True)
         return filtered[:limit]
@@ -243,9 +266,9 @@ class RenderQueueService:
         if job.status != "queued":
             return 0
 
-        queued_ids = list(self.queue._queue)  # noqa: SLF001
+        queued_ids = list(self.queue._queue)
         try:
-            return queued_ids.index(job.job_id) + 1
+            return queued_ids.index(self.inflight.get(job.cache_key or "", [job.job_id])[0]) + 1
         except ValueError:
             return 1
 
@@ -257,11 +280,11 @@ class RenderQueueService:
             job.updated_at = self._now()
             if phase != "queued":
                 job.status = "processing"
-            self.storage.write_job(job_id, asdict(job))
+            self._publish(job)
 
     async def _update_sampling_progress(self, job_id: str, ratio: float) -> None:
         ratio = max(0.0, min(1.0, ratio))
-        mapped = SAMPLING_PROGRESS_START + int(round((SAMPLING_PROGRESS_END - SAMPLING_PROGRESS_START) * ratio))
+        mapped = SAMPLING_PROGRESS_START + round((SAMPLING_PROGRESS_END - SAMPLING_PROGRESS_START) * ratio)
         async with self.lock:
             job = self.jobs[job_id]
             if job.phase != "sampling" or job.status not in {"processing", "queued"}:
@@ -271,7 +294,7 @@ class RenderQueueService:
             job.progress = mapped
             job.status = "processing"
             job.updated_at = self._now()
-            self.storage.write_job(job_id, asdict(job))
+            self._publish(job)
 
     async def _complete_job(self, job_id: str, cache_key: str) -> None:
         video_url, thumb_url = self.storage.result_urls(cache_key)
@@ -283,7 +306,7 @@ class RenderQueueService:
             job.result = {"video_url": video_url, "thumbnail_url": thumb_url, "cache_key": cache_key}
             job.error = {"code": None, "message": None}
             job.updated_at = self._now()
-            self.storage.write_job(job_id, asdict(job))
+            self._publish(job)
 
     async def _fail_job(self, job_id: str, code: str, message: str) -> None:
         async with self.lock:
@@ -293,7 +316,7 @@ class RenderQueueService:
             job.progress = PHASE_PROGRESS["error"]
             job.error = {"code": code, "message": message}
             job.updated_at = self._now()
-            self.storage.write_job(job_id, asdict(job))
+            self._publish(job)
 
     async def _worker(self) -> None:
         while True:
@@ -310,19 +333,13 @@ class RenderQueueService:
 
                 render_dir = self.storage.ensure_render_dir(cache_key)
 
-                async def phase_callback(phase: str) -> None:
-                    await self._update_phase(job_id, phase)
-
-                async def sampling_progress_callback(ratio: float) -> None:
-                    await self._update_sampling_progress(job_id, ratio)
-
                 start_ts = time.monotonic()
-                video_path, thumb_path = await self.comfy_service.render(
+                video_path, thumb_path = await self.renderer.render(
                     image_filename=image_filename,
                     cache_key=cache_key,
                     render_dir=render_dir,
-                    phase_callback=phase_callback,
-                    sampling_progress_callback=sampling_progress_callback,
+                    phase_callback=partial(self._update_phase, job_id),
+                    sampling_progress_callback=partial(self._update_sampling_progress, job_id),
                 )
 
                 self.storage.write_meta(
@@ -333,16 +350,22 @@ class RenderQueueService:
                         "video_path": str(video_path),
                         "thumb_path": str(thumb_path),
                         "elapsed_sec": round(time.monotonic() - start_ts, 2),
-                        "workflow_version": self.settings.workflow_version,
+                        "workflow_version": self.version,
                         "render_preset": self.settings.render_preset,
                         "created_at": self._now(),
                     },
                 )
 
                 await self._complete_job(job_id, cache_key=cache_key)
-            except ComfyError as exc:
+            except (ComfyError, MotionError) as exc:
                 await self._fail_job(job_id, exc.code, exc.message)
-            except Exception as exc:  # noqa: BLE001
-                await self._fail_job(job_id, "COMFY_HTTP_ERROR", str(exc))
+            except Exception as exc:
+                if self.settings.motion_model:
+                    log.exception("Motion worker failed for %s", job_id)
+                    await self._fail_job(
+                        job_id, "MOTION_RENDER_FAILED", "영상을 만들지 못했어요. 다시 시도해 주세요."
+                    )
+                else:
+                    await self._fail_job(job_id, "COMFY_HTTP_ERROR", str(exc))
             finally:
                 self.queue.task_done()

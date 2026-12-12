@@ -37,6 +37,7 @@ class RenderCreateResponse(BaseModel):
     job_id: str
     status: JobStatus
     cache_hit: bool
+    joined: bool = False
     poll_url: str
 
 

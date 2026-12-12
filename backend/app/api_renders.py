@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+import uuid
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from .schemas import (
     RenderCreateRequest,
@@ -10,8 +13,8 @@ from .schemas import (
     RenderHistoryResponse,
     RenderStatusResponse,
 )
+from .services_motion import MAX_UPLOAD
 from .services_queue import RenderQueueService
-
 
 router = APIRouter(prefix="/renders", tags=["renders"])
 
@@ -22,19 +25,55 @@ def get_queue_service() -> RenderQueueService:
     return app_state.queue_service
 
 
+queue_dependency = Depends(get_queue_service)
+
+
 @router.post("", response_model=RenderCreateResponse, status_code=status.HTTP_202_ACCEPTED)
 async def create_render_job(
     req: RenderCreateRequest,
-    queue_service: RenderQueueService = Depends(get_queue_service),
+    queue_service: RenderQueueService = queue_dependency,
 ) -> RenderCreateResponse:
-    return await queue_service.create_job(req)
+    try:
+        return await queue_service.create_job(req)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "표지를 불러올 수 없어요. 다른 표지로 다시 시도해 주세요.") from exc
+
+
+@router.post("/upload", response_model=RenderCreateResponse, status_code=status.HTTP_202_ACCEPTED)
+async def upload_render_job(
+    request: Request,
+    title: str = Query(min_length=1, max_length=160),
+    queue_service: RenderQueueService = queue_dependency,
+) -> RenderCreateResponse:
+    if queue_service.settings.motion_model is None:
+        raise HTTPException(404, "CPU 모드가 필요해요.")
+    if request.headers.get("content-type", "").split(";")[0].lower() not in (
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+    ):
+        raise HTTPException(415, "JPEG, PNG, WebP 표지를 선택해 주세요.")
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_UPLOAD:
+            raise HTTPException(413, "표지는 12MB 이하여야 해요.")
+        data.extend(chunk)
+    req = RenderCreateRequest(
+        track_id=f"local-{uuid.uuid4()}", title=title, artist="내 파일", album_art_url=""
+    )
+    try:
+        return await queue_service.create_job(req, upload=bytes(data))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.get("/history", response_model=RenderHistoryResponse)
 async def get_render_history(
     limit: int = Query(default=6, ge=1, le=50),
     include_failed: bool = Query(default=False),
-    queue_service: RenderQueueService = Depends(get_queue_service),
+    queue_service: RenderQueueService = queue_dependency,
 ) -> RenderHistoryResponse:
     records = await queue_service.list_history(limit=limit, include_failed=include_failed)
     return RenderHistoryResponse(
@@ -59,14 +98,16 @@ async def get_render_history(
 @router.delete("/history", response_model=RenderHistoryClearResponse)
 async def clear_render_history(
     include_failed: bool = Query(default=False),
-    queue_service: RenderQueueService = Depends(get_queue_service),
+    queue_service: RenderQueueService = queue_dependency,
 ) -> RenderHistoryClearResponse:
     deleted_count = await queue_service.clear_history(include_failed=include_failed)
     return RenderHistoryClearResponse(deleted_count=deleted_count)
 
 
 @router.get("/{job_id}", response_model=RenderStatusResponse)
-async def get_render_job(job_id: str, queue_service: RenderQueueService = Depends(get_queue_service)) -> RenderStatusResponse:
+async def get_render_job(
+    job_id: str, queue_service: RenderQueueService = queue_dependency
+) -> RenderStatusResponse:
     status_result = await queue_service.get_job(job_id)
     if not status_result:
         raise HTTPException(status_code=404, detail="job not found")
