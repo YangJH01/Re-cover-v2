@@ -52,6 +52,20 @@ def emblem(s):
 
 def find_sun(s):
     gray = cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)
+    # A large bright ground plane can be brighter than the disk in the sky.
+    if s.peak("sky") > 0.4 and s.peak("sun") > 0.3:
+        candidate = (
+            (gray > 210) & (s.field("sky") > 0.30) & (s.field("sun") > 0.2) & (s.guard < 0.06)
+        ).astype(np.uint8)
+        clean = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, kernel(max(1, s.unit * 2)))
+        contours = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+        for line in sorted(contours, key=cv2.contourArea, reverse=True):
+            area = cv2.contourArea(line)
+            if area < 0.0016 * gray.size:
+                break
+            (cx, cy), radius = cv2.minEnclosingCircle(line)
+            if area > 0.87 * math.pi * radius**2 and 0.02 < radius / min(gray.shape) < 0.29:
+                return cv2.drawContours(np.zeros_like(gray), [line], 0, 1, -1), (cx, cy, radius)
     m = (gray > max(135, float(np.percentile(gray, 66)))) & (s.guard < 0.1)
     mask = biggest(cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, kernel(3 * s.unit)))
     if not 0.004 < mask.mean() < 0.20:
@@ -70,6 +84,22 @@ def paper_guard(s):
     dark = (stroke > 20).astype(np.uint8)
     vertical = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((max(3, round(0.43 * h)), 1), np.uint8))
     guard = s.guard.copy()
+    # Widely letter-spaced microtype can fall below the word detector's threshold.
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((gray < 175).astype(np.uint8))
+    left, top, width, height, area = stats.T
+    u = s.unit
+    narrow = (area > max(1, 5 * u * u)) & (height >= max(2, 3 * u)) & (height < 17 * u) & (width < 24 * u)
+    margin = (top < 0.065 * h) | (top > 0.925 * h)
+    candidates = np.flatnonzero(narrow & margin)
+    keep = np.zeros(len(stats), bool)
+    centers = top[candidates] + 0.5 * height[candidates]
+    for cy in np.unique(np.rint(centers)):
+        row = candidates[np.abs(centers - cy) < max(1, 1.8 * u)]
+        if len(row) >= 5 and np.ptp(left[row]) > 0.20 * w:
+            keep[row] = True
+    if keep.any():
+        letters = cv2.dilate(keep[labels].astype(np.float32), kernel(max(1, 2 * u)))
+        guard = np.maximum(guard, letters)
     for col in np.flatnonzero((vertical > 0).mean(0) > 0.52):
         side = s.detected[:, col:]
         if 0.04 * w < col < 0.96 * w:
@@ -171,10 +201,25 @@ class OrbitScene(Scene):
         self.ry = min(0.62 * r, max(0.0, min(self.cy, h - self.cy) - r) * 0.4)
         dist = np.hypot(self.x - self.cx, self.y - self.cy)
         self.control = 1 - smooth(dist, 1.6 * r, 4.2 * r)
+        self.emission = None
+        ring = self.image.mean(2, dtype=np.float32)
+        inner = ring[(dist > 1.3 * r) & (dist < 1.9 * r)]
+        outer = ring[(dist > 3.1 * r) & (dist < 3.9 * r)]
+        if inner.size and outer.size and np.median(inner) > np.median(outer) + 12:
+            # Transfer the diffuse halo with its emitter. Preserve the fine
+            # grain of the sky when the light crosses the original position.
+            spread = 1 - smooth(dist, 1.7 * r, 4 * r)
+            reference = blur(self.image.astype(np.float32), max(1.0, 1.8 * self.unit))
+            floor = np.median(self.image[(dist > 3.1 * r) & (dist < 3.9 * r)], axis=0).astype(np.float32)
+            self.emission = (reference - floor).clip(0, 255) * spread[..., None]
+            self.plate = self.image - self.emission
+            self.cutout = None
         self.sky = (
             self.image.mean(2, dtype=np.float32) > self.plate[round(self.cy), round(self.cx)].mean() * 0.58
         )
         self.sky = blur(self.sky.astype(np.float32), max(0.6, 2 * self.unit))
+        if s.peak("sky") > 0.4:
+            self.sky *= smooth(s.field("sky"), 0.23, 0.61)
         self.info = {"source_radius": round(r, 1)}
         self.extra = {"sky_mask": self.sky}
 
@@ -194,6 +239,8 @@ class OrbitScene(Scene):
             * scale
             * np.array([1.0, 0.72, 0.37], np.float32)
         )
+        if self.emission is not None:
+            return sky + remap(self.emission, sx, sy, clear=True) * (1 + 0.09 * color)
         fg = remap(self.rgba, sx, sy, clear=True)
         return sky * (1 - fg[:, :, 3:]) + fg[:, :, :3] * (1 + 0.12 * color)
 

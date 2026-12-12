@@ -7,6 +7,7 @@ import numpy as np
 
 from ..planner import blur
 from .core import Scene, advect, biggest, kernel, patch, smooth
+from .planes import relief
 
 
 def inset(image):
@@ -86,6 +87,24 @@ class TideScene(Scene):
         self.extra = {"water": self.water, "foliage": self.breeze, "clouds": self.cloud}
         self.control = np.maximum.reduce([self.water, self.cloud * 0.56, self.breeze * 0.44])
         self.info = {"shore": upper if self.shore else None, "inset": rect}
+        self.raft = None
+        if s.depth is not None and s.peak("figure") > 0.20 and s.peak("sky") > 0.5:
+            group, _, _ = relief(s)
+            x, y, b, c = cv2.boundingRect(group)
+            if (
+                0.004 < group.mean() < 0.18
+                and min(x, y, w - x - b, h - y - c) > 0.03 * min(w, h)
+                and s.field("figure")[group > 0].mean() > 0.085
+                and y + c > upper
+            ):
+                # Maintain a coherent pose on a moving surface. Motion dies
+                # away in the surrounding water instead of bending the oar.
+                distance = cv2.distanceTransform(1 - group, cv2.DIST_L2, 5)
+                self.raft = (1 - smooth(distance, 4 * u, (24 + 15 * strength) * u)) * (1 - self.guard)
+                self.cx, self.cy = x + b * 0.5, y + c * 0.70
+                self.control = np.maximum(self.control, self.raft)
+                self.extra["rider"] = self.raft
+                self.name = "afloat"
 
     def draw(self, p, angle):
         u = self.strength * self.unit
@@ -100,6 +119,12 @@ class TideScene(Scene):
         dx += u * self.cloud * (8.5 * sin(angle) + 2.17 * np.cos(0.41 * self.wind + 2 * angle))
         dy += u * self.cloud * 1.9 * sin(angle + 0.58)
         dx, dy = self.steer(dx, dy, 0.19)
+        if self.raft is not None:
+            roll = self.strength * (0.032 * sin(angle + 0.27) + 0.018 * sin(2 * angle - 1.57))
+            tx = u * (3.5 * sin(angle) - 1.14 * sin(2 * angle)) - (self.y - self.cy) * roll
+            ty = u * (5.8 * sin(2 * angle - 0.68) + 2.33 * sin(angle)) + (self.x - self.cx) * roll
+            dx += self.raft * (tx - dx)
+            dy += self.raft * (ty - dy)
         result = advect(self.image, self.x, self.y, dx, dy, self.strength).astype(np.float32)
         normals = patch(size, 0.51 * a + 0.32 * b + 0.24 * c)
         diffuse = 1 + 0.082 * normals * self.water * self.strength + 0.046 * self.illumination * sin(angle)

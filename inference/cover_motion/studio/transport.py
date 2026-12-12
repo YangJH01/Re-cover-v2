@@ -31,6 +31,10 @@ def identify_flow(s):
         falling = water * (1 - smooth(s.field("face"), 0.065, 0.34)) * (1 - s.guard)
         if np.mean(falling > 0.5) > 0.015:
             return "cascade", falling, (0.0, 1.0)
+    # Orange skies and reflections often dominate a seascape's palette.
+    # Do not infer a stream of hot pigment from color alone.
+    if s.peak("water") > 0.43 and s.score("water", "waves", "lake") > 0.60:
+        return None
     if s.score("fire", "fluid") > 0.60 and s.score("fluid") > 0.19:
         r, _g, b = s.image.astype(np.float32).transpose(2, 0, 1)
         red = smooth(r - b, 49, 151) * smooth(r, 104, 205)

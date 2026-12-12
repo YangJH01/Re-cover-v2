@@ -47,10 +47,18 @@ def hard_objects(s):
     return tower
 
 
+def ruled_surface(gray):
+    h, w = gray.shape
+    edge = cv2.Canny(gray, 55, 150)
+    rows = cv2.morphologyEx(edge, cv2.MORPH_OPEN, np.ones((1, max(5, round(w * 0.05))), np.uint8))
+    cols = cv2.morphologyEx(edge, cv2.MORPH_OPEN, np.ones((max(5, round(h * 0.05)), 1), np.uint8))
+    return np.count_nonzero(rows) / w + np.count_nonzero(cols) / h > 6
+
+
 class AtmosphereScene(Scene):
     """Cloud advection, canopy motion and light, with spatially anchored foreground edges."""
 
-    def __init__(self, s, strength):
+    def __init__(self, s, strength, *, fixed_lines=False):
         super().__init__(s.image, strength, "atmosphere", print_strokes(s))
         h, w = self.h, self.w
         x, y = self.x / w, self.y / h
@@ -77,7 +85,12 @@ class AtmosphereScene(Scene):
         self.phase = tau * (1.31 * x - 0.60 * y)
         self.drift = tau * (0.37 * x + 0.73 * y)
         self.haze = blur(self.image * smooth(lum, 112, 211)[..., None], max(u * 5.5, 0.85))
-        if s.peak("sky") > 0.47 and np.mean(self.cloud > 0.21) > 0.035:
+        if fixed_lines:
+            self.wind.fill(0)
+            self.cloud.fill(0)
+            exposure *= smooth(249 - lum, 1, 73)
+            self.light *= exposure
+        elif s.peak("sky") > 0.47 and np.mean(self.cloud > 0.21) > 0.035:
             self.name = "cloud-drift"
             # Use the signed flow prior from the artist controls only in open sky.
             weights = cv2.resize(self.cloud, s.prediction.shape[1:][::-1], interpolation=cv2.INTER_AREA)
@@ -95,7 +108,9 @@ class AtmosphereScene(Scene):
             self.high = self.image - self.base
         elif s.score("fluid", "abstract", "line") > 0.26 and s.peak("face") < 0.25:
             self.flow = blur(s.motion * available, max(1.0, u * 5))
-        if (s.score("smoke", "forest") > 0.27 and s.peak("foliage") > 0.41) or self.transport is not None:
+        if not fixed_lines and (
+            (s.score("smoke", "forest") > 0.27 and s.peak("foliage") > 0.41) or self.transport is not None
+        ):
             self.mist = RisingNoise((h // 2, w // 2), 49 * u, 21 * u, 2107)
             air = smooth(sky, 0.08, max(0.21, s.peak("sky") * 0.7))
             self.volume = air * exposure * (1 - smooth(rigid, 0.09, 0.40)) * (0.66 + 0.34 * s.color)
@@ -109,7 +124,7 @@ class AtmosphereScene(Scene):
                 if np.mean(self.image[:, :, 2]) > np.mean(self.image[:, :, 0])
                 else np.array([1.0, 0.85, 0.63], np.float32)
             )
-        elif s.peak("light") > 0.33 or s.score("light", "abstract", "glow", "music") > 0.25:
+        elif fixed_lines or s.peak("light") > 0.33 or s.score("light", "abstract", "glow", "music") > 0.25:
             # Image-derived highlights stay on the source, including fragmented glass and foil.
             self.name = "light-sweep"
             vivid = smooth(np.ptp(self.image.astype(np.float32), 2), 11, 76)
@@ -173,7 +188,9 @@ def ambient(s, strength):
     axis = horizontal_trace(im)
     if axis is not None and s.score("music", "line", "waves") > 0.30:
         return TraceScene(s, strength, axis)
-    if s.detected.mean() > 0.39:
+    if s.detected.mean() > 0.39 or (
+        s.detected.mean() > 0.17 and s.peak("type") > 0.47 and np.mean(im > 214) > 0.70
+    ):
         return PrintScene(s, strength)
     if s.score("prism") > 0.30 or not s.context:
         spec = spectrum(im)
@@ -237,7 +254,11 @@ def ambient(s, strength):
         return TideScene(s, strength)
     printed = paper_shape(s)
     if printed is not None:
+        if s.peak("sky") > 0.5 and s.peak("type") > 0.23:
+            return AtmosphereScene(s, strength, fixed_lines=True)
         return PaperScene(s, strength, printed)
+    if ruled_surface(v):
+        return AtmosphereScene(s, strength, fixed_lines=True)
     if (
         s.peak("building") < 0.47
         and not (student and s.peak("sky") > 0.43)

@@ -132,6 +132,72 @@ class StudioLearningTests(unittest.TestCase):
 
 
 class StudioRenderTests(unittest.TestCase):
+    def test_warm_sky_above_a_wave_is_not_hot_liquid(self):
+        p, t, m = blank(144, 256)
+        rgb = np.full((144, 256, 3), (250, 123, 30), np.uint8)
+        rgb[65:] = (11, 132, 181)
+        m["water"][8:] = 0.92
+        m["sky"][:8] = 0.85
+        e = Evidence(concepts={"waves": -3.2, "fluid": -3.5}, source="vision")
+        scene = build_scene(rgb, p, m, t, evidence=e)
+        self.assertEqual(scene.name, "tide")
+        self.assertGreater(float(scene.extra["water"][90:].mean()), 0.56)
+
+    def test_printed_accent_inside_a_logo_is_not_lost_on_a_coarse_type_map(self):
+        from inference.cover_motion.studio.hair import overlay_letters
+
+        rgb = np.full((200, 248, 3), (14, 39, 101), np.uint8)
+        types = np.zeros((200, 248), np.float32)
+        color = (239, 12, 218)
+        for x, y in ((39, 66), (187, 67), (119, 135)):
+            rgb[y : y + 24, x : x + 16] = color
+            types[y : y + 24, x : x + 16] = 0.85
+        rgb[91:102, 123:134] = color
+        rgb[14:25, 119:130] = color
+        guard = overlay_letters(rgb, types, (types > 0.5).astype(np.float32))
+        self.assertEqual(guard[95, 129], 1)
+        self.assertEqual(guard[17, 122], 0)
+
+    def test_handwriting_can_change_with_no_motion_on_a_grid(self):
+        rgb = np.full((160, 224, 3), 248, np.uint8)
+        rgb[::12, :] = 180
+        rgb[:, ::15] = 180
+        p, t, m = blank(160, 224)
+        t[38:121, 50:174] = 1
+        m["type"][:] = 0.76
+        for x in range(58, 169, 19):
+            cv2.line(rgb, (x, 45), (x - 7, 110), (205, 30, 40), 4)
+        e = Evidence(concepts={"type": -4.0})
+        sc = build_scene(rgb, p, m, t, evidence=e)
+        self.assertEqual(sc.info.get("ink"), "color")
+        a, b = sc.frame(0.16), sc.frame(0.64)
+        gray = np.ptp(rgb, axis=2) == 0
+        np.testing.assert_array_equal(a[gray], b[gray])
+        self.assertGreater(float(cv2.absdiff(a, b)[~gray].mean()), 15)
+
+    def test_rigid_rider_on_a_moving_surface(self):
+        h, w = 190, 270
+        rgb = np.full((h, w, 3), (130, 194, 230), np.uint8)
+        rgb[103:] = (35, 56, 97)
+        rgb[76:119, 118:150] = (115, 37, 22)
+        p, t, m = blank(h, w)
+        m["figure"][7:12, 10:14] = 0.8
+        m["water"][10:] = 0.97
+        m["sky"][:10] = 0.9
+        d = np.zeros((h, w), np.float32)
+        d[76:119, 118:150] = 0.78
+        e = Evidence(concepts={"water": -3.0}, source="vision", depth=d)
+        sc = build_scene(rgb, p, m, t, evidence=e)
+        self.assertEqual(sc.name, "afloat")
+        xy = []
+        for v in (0, 0.17, 0.43, 0.79):
+            result = sc.frame(v)
+            ys, xs = np.nonzero(result[..., 0] > result[..., 1])
+            xy.append([xs.mean(), ys.mean(), np.ptp(xs)])
+        self.assertGreater(float(np.ptp(xy, axis=0)[:2].max()), 1.0)
+        self.assertLessEqual(float(np.ptp(xy, axis=0)[2]), 3)
+        np.testing.assert_array_equal(sc.frame(1.0), sc.frame(0.0))
+
     def test_text_box_protects_the_stroke_but_not_its_negative_space(self):
         rgb = np.full((120, 210, 3), (127, 36, 42), np.uint8)
         p, t, m = blank(120, 210)
@@ -171,6 +237,9 @@ class StudioRenderTests(unittest.TestCase):
         scene = build_scene(rgb, p, m, t, evidence=e)
         self.assertEqual(scene.name, "suspended")
         self.assertGreater(float(np.ptp(np.stack([scene.frame(v) for v in (0, 0.5)]), axis=0).max()), 80)
+        m["sky"][:] = 0
+        self.assertEqual(build_scene(rgb, p, m, t, evidence=e).name, "pulse")
+        m["sky"][:] = 0.81
         e.depth = np.broadcast_to(np.linspace(0, 1, 192, dtype=np.float32)[:, None], depth.shape)
         self.assertNotEqual(build_scene(rgb, p, m, t, evidence=e).name, "suspended")
 

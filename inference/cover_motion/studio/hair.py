@@ -24,13 +24,25 @@ def overlay_letters(image, types, detected):
         return out
     color = ((gap < 6) & (v > 145) & (s > 138)).astype(np.uint8)
     link = cv2.dilate(color, kernel(max(1, u * 2)))
-    groups, labels, stats, _ = cv2.connectedComponentsWithStats(link)
+    groups, labels, stats, centers = cv2.connectedComponentsWithStats(link)
     mass = np.bincount(labels.ravel(), weights=((types > 0.15) * color).ravel(), minlength=groups)
     keep = (mass > max(6, 24 * u * u)) & (stats[:, 2:4].max(axis=1) > 12 * u)
     keep[0] = False
     mask = (keep[labels] * color).astype(np.uint8)
     if mask.mean() > 0.16:
         return out
+    # A detached accent can lie entirely between the letter strokes. A
+    # lower-resolution type map need not cover the inside of every glyph.
+    if keep.sum() >= 3 and mask.mean() > 0.012:
+        hull = cv2.convexHull(cv2.findNonZero(mask))
+        extra = (~keep) & (stats[:, 4] > 260 * u * u)
+        extra[0] = False
+        for i in np.flatnonzero(extra):
+            if cv2.pointPolygonTest(hull, tuple(centers[i]), False) >= 0:
+                keep[i] = True
+        expanded = keep[labels] * color
+        if expanded.mean() <= 0.16:
+            mask = expanded.astype(np.uint8)
     return cv2.dilate(mask, kernel(max(1, u * 2)))
 
 

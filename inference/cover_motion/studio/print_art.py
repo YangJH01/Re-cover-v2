@@ -76,7 +76,12 @@ def row_pigment(image):
     strength = smooth(hist.max(1) / w, 0.012, 0.064)
     colors = np.stack((dominant // 121, (dominant // 11) % 11, dominant % 11), 1).astype(np.float32) * 24 + 12
     gap = np.linalg.norm(image - colors[:, None], axis=2)
-    return (1 - smooth(gap, 20, 63)) * strength[:, None]
+    ink = (1 - smooth(gap, 20, 63)) * strength[:, None]
+    if ink.mean() > 0.56:
+        # On a predominantly flat colored background the mode describes
+        # the substrate. Falling back to pale glyphs prevents horizontal bars.
+        return smooth(image.min(2).astype(np.float32), 188, 237)
+    return ink
 
 
 class PrintScene(Scene):
@@ -90,6 +95,7 @@ class PrintScene(Scene):
         )
         x, y = self.x / self.w, self.y / self.h
         self.f = f
+        self.handwriting = False
         if self.paper:
             substrate = np.percentile(f[::4, ::4], 94, axis=(0, 1)).astype(np.float32)
             self.under = substrate
@@ -102,6 +108,15 @@ class PrintScene(Scene):
             )
             self.control = smooth(substrate.mean().item() - brightness, 6.0, 90.0)
             self.original_ink = smooth(hue, 15.0, 73.0)
+            colored = smooth(hue, 32, 97) * s.guard
+            if colored.mean() > 0.009 and colored.sum() > 0.38 * (self.control * s.guard).sum():
+                self.handwriting = True
+                self.control = colored
+                self.phase = tau * (0.37 * x + 0.89 * y)
+                self.energy = 0.62 + 0.38 * s.color
+                self.extra["lettering"] = colored
+                self.info = {"ink": "color"}
+                return
             rows = self.control.mean(1)
             spectrum = np.abs(np.fft.rfft(rows - rows.mean()))
             hi = min(self.h // 6, 75)
@@ -119,8 +134,12 @@ class PrintScene(Scene):
             cx = float((x * weight).sum() / max(1, float(weight.sum())))
             cy = float((y * weight).sum() / max(1, float(weight.sum())))
             radius = np.hypot(x - cx, y - cy)
-            self.phase = tau * (radius * 2.74 + 0.28 * x - 0.096 * y)
+            # Wide variations on a smooth gradient, faster ripples on a busy print.
+            spread = float(np.mean(f[::4, ::4].std(axis=(0, 1))))
+            scale = smooth(spread, 25, 68)
+            self.phase = tau * (radius * (0.73 + 2.01 * scale) + 0.28 * x - 0.096 * y)
             self.control = (0.27 + 0.73 * s.color) * (1 - 0.84 * ink)
+            self.control *= 0.46 + 0.54 * scale
             self.spectrum = tau * (y + 0.86 * x)
             # RGB rotation around the neutral gray axis, leaving paper and gray ink neutral.
             self.base = brightness[:, :, None]
@@ -132,6 +151,12 @@ class PrintScene(Scene):
 
     def draw(self, p, angle):
         strength = self.strength
+        if self.handwriting:
+            wave = np.cos(self.phase - angle)
+            light = np.exp(5.2 * (wave - 1))
+            gain = self.energy * self.control * strength
+            ink = self.f * (1 - (gain * (0.16 + 0.37 * np.sin(self.phase - angle)))[..., None])
+            return ink + (self.under - ink) * (0.56 * gain * light)[..., None]
         if self.paper:
             pos = self.phase - angle
             reveal = np.exp(5.3 * (np.cos(pos + 0.43) - 1))

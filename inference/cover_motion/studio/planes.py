@@ -40,7 +40,13 @@ def foreground(s, strength):
     if s.depth is None:
         return None
     grounded = s.score("animal") > 0.58
-    if not grounded and (s.peak("sky") < 0.42 or s.maps["sky"].mean() < 0.15):
+    figure = s.peak("figure") > 0.24 and s.peak("face") > 0.24
+    # A small detached emblem can float even with no identifiable sky behind it.
+    reduced = s.image[::6, ::6].astype(np.float32)
+    backdrop = np.median(reduced, axis=(0, 1))
+    plain = (np.abs(reduced - backdrop).max(2) < 14).mean() > 0.68
+    sky = s.peak("sky") >= 0.42 and s.maps["sky"].mean() >= 0.15
+    if not (grounded or figure or plain or sky):
         return None
     mask, level, z = relief(s)
     if not 0.03 < mask.mean() < 0.50 or level < 0.43:
@@ -50,10 +56,11 @@ def foreground(s, strength):
     h, w = mask.shape
     x, y, a, b = cv2.boundingRect(mask)
     floor = np.median(s.depth[-max(1, h // 12) :]) > 0.45
-    resting = floor and a > b and y + b > 0.65 * h and s.score("figure", "animal") > 0.45
+    resting = floor and a > b and y + b > 0.65 * h and (figure or s.score("figure", "animal") > 0.45)
     if (grounded or resting) and a > 0.26 * w and b > 0.20 * h:
         return GroundScene(s, strength, mask)
-    if floor:
+    isolated = plain and not sky and mask.mean() < 0.19 and min(x, y, w - x - a, h - y - b) > 0.15 * min(w, h)
+    if not isolated and (floor or not sky):
         return None
     if min(x, y, w - x - a, h - y - b) < 0.042 * min(w, h) or level < 0.56:
         return None
@@ -61,14 +68,15 @@ def foreground(s, strength):
         return None
     cut = floating_mask(s, mask, z)
     if cut is not None:
-        return DriftScene(s, strength, cut)
+        return DriftScene(s, strength, cut, isolated)
 
 
 class DriftScene(Scene):
     """Move a disconnected shape once and keep the distant painted sky continuous."""
 
-    def __init__(self, s, strength, mask):
-        super().__init__(s.image, strength, "suspended", s.guard)
+    def __init__(self, s, strength, mask, isolated=False):
+        super().__init__(s.image, strength, "pulse" if isolated else "suspended", s.guard)
+        self.isolated = isolated
         self.cutout = self.matte = mask
         self.plate, self.rgba = split_layer(self.image, mask, s.unit, fringe=True)
         u = self.unit
@@ -93,8 +101,18 @@ class DriftScene(Scene):
         tx = u * (4.7 * sin(angle - 0.36) + 1.25 * sin(2 * angle - 0.08))
         ty = u * (-11.1 * cos(angle - 0.45) + 2.75 * sin(2 * angle - 0.41))
         tilt = amp * (0.040 * sin(angle - 0.82) + 0.012 * cos(2 * angle + 0.29))
-        sx = self.x - tx + self.xx * (cos(tilt) - 1) + self.yy * sin(tilt)
-        sy = self.y - ty + self.yy * (cos(tilt) - 1) - self.xx * sin(tilt)
+        if self.isolated:
+            # Paired impulses and a long rest change the scale of a detached mark.
+            beat = 4 * angle
+            impulse = np.exp(7 * (cos(beat) - 1)) + 0.56 * np.exp(11 * (cos(beat - 1.52) - 1))
+            scale = 1 + amp * (0.064 * float(impulse) - 0.012)
+            tx *= 0.45
+            ty *= 0.45
+            tilt *= 0.45
+        else:
+            scale = 1.0
+        sx = self.x - tx + self.xx * (cos(tilt) / scale - 1) + self.yy * (sin(tilt) / scale)
+        sy = self.y - ty + self.yy * (cos(tilt) / scale - 1) - self.xx * (sin(tilt) / scale)
         fg = remap(self.rgba, sx, sy, clear=True)
         breeze = np.sin(self.wave - angle)
         plate = remap(
