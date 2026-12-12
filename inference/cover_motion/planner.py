@@ -42,7 +42,9 @@ class TextGuard:
     """Local word detection. No OCR recognition or transcription leaves the device."""
 
     def __init__(self, weights: Path):
-        model = cv2.dnn_TextDetectionModel_DB(str(weights))
+        # The Windows DNN importer can fail on non-ASCII absolute paths.
+        net = cv2.dnn.readNetFromONNX(np.frombuffer(weights.read_bytes(), np.uint8))
+        model = cv2.dnn_TextDetectionModel_DB(net)
         model.setInputSize(480, 480)
         model.setInputMean((123.675, 116.28, 103.53))
         model.setInputScale(1 / (255 * np.array([0.229, 0.224, 0.225])))
