@@ -68,18 +68,8 @@ class TideScene(Scene):
         self.cloud *= 1 - smooth(hard, 0.10, 0.35)
         if self.shore:
             self.cloud *= 1 - smooth(self.y, upper - 45 * u, upper)
-        # Perspective from the shore to the viewer. Multi-scale sine trains travel at different rates.
-        yy, xx = np.indices((h // 2, w // 2), np.float32)
-        xx /= w // 2
-        yy /= h // 2
-        z = ((yy - upper / h) / max(0.24, 1 - upper / h)).clip(0, 1)
-        z = 0.10 + 0.90 * z
-        self.depth = patch((w, h), z)
-        phase = np.log1p(4 * z)
-        self.a = tau * (0.73 * xx + phase * 4.48 + 0.09 * np.sin(tau * (1.9 * xx + yy)))
-        self.b = tau * (phase * 7.21 - 1.7 * xx + 0.11 * np.cos(tau * (4 * xx - 2 * yy)))
-        self.c = tau * (phase * 12.13 + 0.64 * xx + 0.41 * np.sin(tau * (2.31 * xx + 0.30 * yy)))
-        self.d = tau * (phase * 1.82 - 0.26 * xx + 0.18 * np.cos(tau * (1.6 * xx + yy)))
+        self.angle = 0
+        self.wavefronts(upper)
         self.illumination = s.field("light") * s.color
         self.amp = self.water * (0.69 + 0.45 * s.motion) * u * strength * (0.37 + self.depth)
         self.wind = tau * (2 * self.x / w + 0.76 * self.y / h)
@@ -97,14 +87,47 @@ class TideScene(Scene):
                 and s.field("figure")[group > 0].mean() > 0.085
                 and y + c > upper
             ):
-                # Maintain a coherent pose on a moving surface. Motion dies
-                # away in the surrounding water instead of bending the oar.
-                distance = cv2.distanceTransform(1 - group, cv2.DIST_L2, 5)
-                self.raft = (1 - smooth(distance, 4 * u, (24 + 15 * strength) * u)) * (1 - self.guard)
-                self.cx, self.cy = x + b * 0.5, y + c * 0.70
-                self.control = np.maximum(self.control, self.raft)
-                self.extra["rider"] = self.raft
-                self.name = "afloat"
+                self.carry(group)
+
+    def wavefronts(self, upper, wet=None):
+        h, w = self.h, self.w
+        # Perspective from the shore to the viewer. Multi-scale sine trains travel at different rates.
+        yy, xx = np.indices((h // 2, w // 2), np.float32)
+        xx /= w // 2
+        yy /= h // 2
+        if wet is not None and self.angle:
+            # Project the wave trains onto the sloping water plane in pixel
+            # units. Estimate near and far limits from its visible extent.
+            c, d = map(float, (np.cos(self.angle), np.sin(self.angle)))
+            yy, xx = (c * yy - d * xx * w / h), (c * xx + d * yy * h / w)
+            region = cv2.resize(wet, (w // 2, h // 2), interpolation=cv2.INTER_AREA) > 0.45
+            if not region.any():
+                self.angle = 0
+                return self.wavefronts(upper)
+            lo, hi = np.percentile(yy[region], [0.5, 99.5])
+            z = np.clip((yy - float(lo)) / max(0.24, float(hi - lo)), 0, 1)
+        else:
+            z = ((yy - upper / h) / max(0.24, 1 - upper / h)).clip(0, 1)
+        z = 0.10 + 0.90 * z
+        self.depth = patch((w, h), z)
+        phase = np.log1p(4 * z)
+        self.a = tau * (0.73 * xx + phase * 4.48 + 0.09 * np.sin(tau * (1.9 * xx + yy)))
+        self.b = tau * (phase * 7.21 - 1.7 * xx + 0.11 * np.cos(tau * (4 * xx - 2 * yy)))
+        self.c = tau * (phase * 12.13 + 0.64 * xx + 0.41 * np.sin(tau * (2.31 * xx + 0.30 * yy)))
+        self.d = tau * (phase * 1.82 - 0.26 * xx + 0.18 * np.cos(tau * (1.6 * xx + yy)))
+
+    def carry(self, group):
+        # Maintain a coherent pose on a moving surface. Motion dies
+        # away in the surrounding water instead of bending the oar.
+        x, y, b, c = cv2.boundingRect(group)
+        distance = cv2.distanceTransform(1 - group, cv2.DIST_L2, 5)
+        self.raft = (1 - smooth(distance, 4 * self.unit, (24 + 15 * self.strength) * self.unit)) * (
+            1 - self.guard
+        )
+        self.cx, self.cy = x + b * 0.5, y + c * 0.70
+        self.control = np.maximum(self.control, self.raft)
+        self.extra["rider"] = self.raft
+        self.name = "afloat"
 
     def draw(self, p, angle):
         u = self.strength * self.unit
@@ -115,6 +138,9 @@ class TideScene(Scene):
         size = (self.w, self.h)
         dx = patch(size, 3.3 * d + 1.3 * b - 0.65 * c) * self.amp
         dy = patch(size, 1.83 * a + 0.80 * b + 0.48 * c + 1.49 * d) * self.amp
+        if self.angle:
+            c, d = map(float, (np.cos(self.angle), np.sin(self.angle)))
+            dx, dy = c * dx - d * dy, d * dx + c * dy
         dx += u * self.breeze * (2.05 * np.sin(self.wind - 2 * angle) + 0.84 * sin(3 * angle))
         dx += u * self.cloud * (8.5 * sin(angle) + 2.17 * np.cos(0.41 * self.wind + 2 * angle))
         dy += u * self.cloud * 1.9 * sin(angle + 0.58)

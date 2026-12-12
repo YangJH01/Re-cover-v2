@@ -8,6 +8,7 @@ from PIL import Image, ImageOps
 REVISION = "ed25f3a31f01632728cabb09d1542f84ab7b0056"
 PATCH = 14
 DEPTH_FORMAT = "cover-depth-v1"
+RESPONSE_CHANNELS = "motion,light,persistence,relative"
 MEAN = (0.485, 0.456, 0.406)
 STD = (0.229, 0.224, 0.225)
 MATERIALS = (

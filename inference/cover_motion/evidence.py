@@ -15,6 +15,10 @@ class Evidence:
     concepts: dict[str, float] = field(default_factory=dict)
     source: str = "base"
     depth: np.ndarray | None = None
+    response: np.ndarray | None = None
+    choices: np.ndarray | None = None
+    actors: dict[str, np.ndarray] = field(default_factory=dict)
+    details: dict[str, np.ndarray] = field(default_factory=dict)
 
     def set_depth(self, raw):
         """Relative inverse depth, with image-dependent extremes trimmed. Nearer is brighter."""
@@ -45,6 +49,9 @@ class ContextPredictor:
             raise ValueError("Expected a matching concept bank")
 
     def __call__(self, image):
-        pixels = np.asarray(image.convert("RGB").resize((384, 384), Image.Resampling.BILINEAR), np.float32)
+        pixels = np.asarray(
+            image.convert("RGB").resize((384, 384), Image.Resampling.BILINEAR),
+            np.float32,
+        )
         data = np.ascontiguousarray((pixels / 127.5 - 1).transpose(2, 0, 1)[None])
         return self.session.run(["subjects"], {"pixels": data})[0][0]

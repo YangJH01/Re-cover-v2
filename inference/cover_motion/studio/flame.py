@@ -63,8 +63,9 @@ class RisingNoise:
 
 
 class FlameScene(Scene):
-    def __init__(self, s, strength, sources):
+    def __init__(self, s, strength, sources, *, candle=False):
         super().__init__(s.image, strength, "rising-fire", s.guard)
+        self.candle = candle
         self.warm = np.array([1.0, 0.53, 0.17], np.float32)
         self.gold = np.array([1.0, 0.83, 0.36], np.float32)
         self.matte = np.maximum.reduce([m for m, _ in sources])
@@ -97,12 +98,22 @@ class FlameScene(Scene):
             reach *= 1 - smooth(dy, 0.87, 1.10)
             power = (0.30 + lift * 0.70) * reach * strength * u * scale
             power *= 0.87 + 0.27 * s.motion[region]
+            if candle:
+                # On a wick the flame leans as a single tongue. The base
+                # remains attached while the tip reacts to long, gentle gusts.
+                power = strength * min(0.16 * h, 0.44 * w) * reach * (1 - smooth(dy, -0.18, 0.89))
             self.control = np.maximum(self.control, emit)
-            turbulence = [
-                RisingNoise(power.shape, ax * scale * u, ay * scale * u, 7713 + i * 4 + j)
-                for j, (ax, ay) in enumerate([(36, 49), (15, 24), (7, 14), (4, 9)])
-            ]
+            turbulence = (
+                []
+                if candle
+                else [
+                    RisingNoise(power.shape, ax * scale * u, ay * scale * u, 7713 + i * 4 + j)
+                    for j, (ax, ay) in enumerate([(36, 49), (15, 24), (7, 14), (4, 9)])
+                ]
+            )
             self.plumes.append((region, power, heat, bright, dy, turbulence))
+            if candle:
+                continue
             # Each spark has its own lifespan and launch point on the painted surface.
             rng = np.random.default_rng(913 + i)
             yy, xx = np.nonzero(mask)
@@ -125,6 +136,8 @@ class FlameScene(Scene):
                 )
         self.exposure = blur(self.control, max(u * 6, 1)) * (0.64 + 0.33 * s.color)
         self.cloud = smooth(s.field("cloud"), 0.31, 0.73) * smooth(s.field("sky"), 0.3, 0.63)
+        if candle:
+            self.cloud.fill(0)
         self.cloud *= 1 - smooth(self.control, 0.07, 0.33)
         self.sky_shift = (0.27 + np.cos(self.y / self.h * 5) * 0.55) * self.cloud
         self.extra = {"clouds": self.cloud, "emission": self.exposure}
@@ -159,7 +172,17 @@ class FlameScene(Scene):
         wave = 0.48 * sin(7 * angle + 0.64) + 0.23 * sin(12 * angle + 2.94) + 0.14 * sin(19 * angle - 1.37)
         rgb = remap(self.plate, self.x - dx, self.y - dy)
         plume = self.emission.copy()
-        for roi, power, heat, bright, altitude, fields in self.plumes:
+        for i, (roi, power, heat, bright, altitude, fields) in enumerate(self.plumes):
+            if self.candle:
+                phase = 3 * angle + 1.63 * i + 0.9 * altitude
+                gust = (
+                    0.63 * np.sin(phase) + 0.26 * np.sin(2 * phase + angle) + 0.11 * np.cos(4 * phase - angle)
+                )
+                sx = self.x[roi] - power * gust
+                sy = self.y[roi] + power * (0.4 * wave + 0.25 * np.sin(phase + angle))
+                plume[roi] = remap(self.emission, sx, sy)
+                light[roi] += heat * (0.24 * wave + 0.18 * gust)
+                continue
             curl = fields[0].at(p)
             tongue = fields[1].at(2 * p)
             eddy = fields[2].at(2 * p)

@@ -2,6 +2,7 @@
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from math import tau
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -163,7 +164,7 @@ class Loop:
                 yield frame.result()
 
 
-def write_loop(loop: Loop, path: Path, count: int, fps: int, *, workers=1):
+def write_loop(loop: Loop, path: Path, count: int, fps: int, *, workers=1, web=False, progress=None):
     """Stream frames and replace the destination only after encoding succeeds."""
     if path.suffix.lower() != ".mp4" or count < 2 or fps < 1:
         raise ValueError("Expected .mp4 output, at least two frames, and positive fps")
@@ -173,29 +174,29 @@ def write_loop(loop: Loop, path: Path, count: int, fps: int, *, workers=1):
     with NamedTemporaryFile(dir=path.parent, suffix=".mp4", delete=False) as f:
         pending = Path(f.name)
     try:
-        with imageio.get_writer(
-            str(pending),
-            fps=fps,
-            codec="libx264",
-            quality=None,
-            pixelformat="yuv420p",
-            macro_block_size=1,
-            # Limit the quality discontinuity between the last P-frame and first I-frame.
-            output_params=[
-                "-qp",
-                "2",
-                "-x264-params",
-                "ipratio=1.0",
-                "-bf",
-                "0",
-                "-preset",
-                "fast",
-                "-movflags",
-                "+faststart",
-            ],
+        # The master keeps fixed quantization. A delivery copy spends more bits
+        # at the wrap to reduce the last P-frame vs first I-frame discontinuity.
+        encoder = ["-qp", "2", "-x264-params", "ipratio=1.0", "-bf", "0", "-preset", "fast"]
+        if web:
+            encoder = ["-crf", "15", "-g", str(count), "-bf", "3"]
+            if count >= 6:
+                encoder += ["-x264-params", f"zones=0,1,q=2/{count - 2},{count - 1},q=2"]
+        # ImageIO skips close on an exception. Release FFmpeg before unlinking on Windows.
+        with closing(
+            imageio.get_writer(
+                str(pending),
+                fps=fps,
+                codec="libx264",
+                quality=None,
+                pixelformat="yuv420p",
+                macro_block_size=1,
+                output_params=encoder + ["-movflags", "+faststart"],
+            )
         ) as writer:
-            for frame in loop.frames(count, workers=workers):
+            for index, frame in enumerate(loop.frames(count, workers=workers), 1):
                 writer.append_data(frame)
+                if progress is not None:
+                    progress(index, count)
         video = cv2.VideoCapture(str(pending))
         try:
             if round(video.get(cv2.CAP_PROP_FRAME_COUNT)) != count or not video.read()[0]:

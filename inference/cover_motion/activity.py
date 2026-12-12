@@ -71,13 +71,16 @@ def activity_loss(pred, ranks, axis, axis_weight, valid, *, direction_scale=0.25
     return (error * weight).sum() / weight.sum().clamp_min(1)
 
 
-def save_activity(heads, path):
+RESPONSE_FORMAT = "cover-response-v1"
+
+
+def save_activity(heads, path, *, response=False):
     if not 1 <= len(heads) <= 5 or any(
         not h.with_geometry or not h.with_axis or h.residual or h.width != heads[0].width for h in heads
     ):
         raise ValueError("Use matching four-output activity heads with geometry")
     metadata = {
-        "format": "cover-activity-v2",
+        "format": RESPONSE_FORMAT if response else "cover-activity-v2",
         "encoder_revision": REVISION,
         "members": str(len(heads)),
         "width": str(heads[0].width),
@@ -85,10 +88,11 @@ def save_activity(heads, path):
     save_file(ActivityModel(heads).state_dict(), str(path), metadata=metadata)
 
 
-def load_activity(path, device):
+def load_activity(path, device, *, response=False):
     with safe_open(path, framework="pt", device="cpu") as f:
         meta = f.metadata() or {}
-        if meta.get("format") != "cover-activity-v2" or meta.get("encoder_revision") != REVISION:
+        expected = RESPONSE_FORMAT if response else "cover-activity-v2"
+        if meta.get("format") != expected or meta.get("encoder_revision") != REVISION:
             raise ValueError("Expected a matching activity checkpoint")
         n = int(meta["members"])
         width = int(meta["width"])

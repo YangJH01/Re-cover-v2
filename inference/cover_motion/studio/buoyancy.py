@@ -129,6 +129,7 @@ class BuoyancyScene(Scene):
         fy, fx = np.unravel_index(light.argmax(), light.shape)
         self.particles = []
         self.source = image
+        self.plate = None
         if face.max() > 0.36 and light[fy, fx] > 4:
             box = biggest((gray > max(32, gray[fy, fx] * 0.31)) & (face > 0.21) & (figure > 0.25))
             ys, xs = np.nonzero(box)
@@ -221,9 +222,17 @@ class BuoyancyScene(Scene):
         a = np.sin(self.a + 2 * angle)
         b = np.sin(self.b - 3 * angle)
         c = np.cos(self.c + angle)
-        dx += patch(size, self.strengths * (a + 0.54 * b + 0.45 * c)) * (1 - self.body)
-        dy += patch(size, self.strengths * (0.4 * a - 0.46 * b + 0.35 * c)) * (1 - self.body)
+        wave_x = patch(size, self.strengths * (a + 0.54 * b + 0.45 * c))
+        wave_y = patch(size, self.strengths * (0.4 * a - 0.46 * b + 0.35 * c))
+        if self.plate is None:
+            dx += wave_x * (1 - self.body)
+            dy += wave_y * (1 - self.body)
         result = advect(self.source, self.x, self.y, dx, dy, self.strength).astype(np.float32)
+        if self.plate is not None:
+            # Apply refraction to the restored water behind the moving body.
+            # Warping transparent foreground pixels has no effect on the plate.
+            water = advect(self.plate, self.x, self.y, wave_x, wave_y, self.strength)
+            result = result[:, :, :3] + water * (1 - result[:, :, 3:])
         # Light passing through the surface spreads and attenuates with depth.
         phase = self.shaft + 0.08 * a + 0.11 * b
         shafts = (
@@ -233,7 +242,10 @@ class BuoyancyScene(Scene):
         )
         ripples = 0.55 * a + 0.35 * b + 0.2 * c
         caustic = np.maximum(0, ripples) ** 5
-        glow = patch(size, (self.depth * (7.0 * caustic + 4.0 * ripples) + shafts * (1.7 + 2 * self.depth)))
+        glow = patch(
+            size,
+            (self.depth * (7.0 * caustic + 4.0 * ripples) + shafts * (1.7 + 2 * self.depth)),
+        )
         bright = patch(size, 0.10 * self.depth * a + 0.042 * shafts)
         result *= 1 + self.strength * bright[..., None]
         result += self.tint[None, None, :] * (self.strength * glow * (1 - 0.63 * self.body))[..., None]

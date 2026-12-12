@@ -26,13 +26,45 @@ def display_image(image, side):
 class CoverAnimator:
     """Load once, then call animate for each new cover."""
 
-    def __init__(self, model: Path, *, device=None, encoder=None, motion_only=False):
+    def __init__(
+        self,
+        model: Path,
+        *,
+        device=None,
+        encoder=None,
+        motion_only=False,
+        cinema=None,
+        low_memory=False,
+        student=False,
+    ):
         self.guard = TextGuard(model / "ppocr.onnx") if (model / "ppocr.onnx").is_file() else None
         self._lite = None
         self._cuda = None
         self.context_path = model / "scene.onnx"
         self._context = None
         self.motion_only = motion_only
+        self.cinema = None
+        self.student = student
+        if student and (cinema is not None or motion_only):
+            raise ValueError("Use the student with materials and without the Cinema vision model")
+        if low_memory and cinema is None:
+            raise ValueError("Low memory vision requires Cinema mode")
+        if cinema is not None and motion_only:
+            raise ValueError("Cinema requires material maps")
+        self._load_predictor(model, device, encoder, motion_only)
+        if student and not (self._lite.with_choice if self._lite is not None else self.choice is not None):
+            raise ValueError("The student requires an exported motion choice head")
+        if cinema is not None:
+            if not (self._lite.with_materials if self._lite is not None else self.material is not None):
+                raise ValueError("Cinema requires material maps")
+            import torch
+
+            from .cinema.vision import Vision
+
+            self.cinema = Vision(cinema, low_memory=low_memory)
+            self._cuda = torch.cuda
+
+    def _load_predictor(self, model, device, encoder, motion_only):
         if (model / "motion.onnx").is_file():
             if (model / "head.safetensors").is_file():
                 raise ValueError("Use separate directories for ONNX and PyTorch checkpoints")
@@ -62,12 +94,36 @@ class CoverAnimator:
         if (model / "material.safetensors").is_file() and not motion_only:
             self.material = load_material(model / "material.safetensors", self.device)
         self.activity = None
+        self.response = None
+        self.choice = None
+        self.actors = None
+        self.details = None
         self.surface = None
         self.depth = None
+        if (
+            not motion_only
+            and (model / "response.safetensors").is_file()
+            and not (model / "activity.safetensors").is_file()
+        ):
+            raise ValueError("Region response requires an activity head")
         if (model / "activity.safetensors").is_file() and not motion_only:
             self.activity = load_activity(model / "activity.safetensors", self.device)
+            if (model / "response.safetensors").is_file():
+                self.response = load_activity(model / "response.safetensors", self.device, response=True)
         if (model / "surface.safetensors").is_file() and self.material is not None:
             self.surface = load_surface(model / "surface.safetensors", self.device)
+        if self.student and self.surface is not None and (model / "choice.safetensors").is_file():
+            from .cinema.choice import load_choice
+
+            self.choice = load_choice(model / "choice.safetensors", self.device)
+            if (model / "actors.safetensors").is_file():
+                from .cinema.actor import load_actors
+
+                self.actors = load_actors(model / "actors.safetensors", self.device)
+                if (model / "details.safetensors").is_file():
+                    from .cinema.actor import load_details
+
+                    self.details = load_details(model / "details.safetensors", self.device)
         if (model / "depth.safetensors").is_file() and self.material is not None:
             from .depth import load_depth
 
@@ -83,7 +139,9 @@ class CoverAnimator:
         use_vision = studio and context and not self.motion_only and self.context_path.is_file()
         compact = studio and not use_vision
         if self._lite is not None:
-            output, materials, evidence = self._lite.analyze(image, studio, compact=compact)
+            output, materials, evidence = self._lite.analyze(
+                image, studio, compact=compact, student=self.student
+            )
         else:
             output, materials, evidence = self._predict_torch(image, studio, compact)
         if use_vision:
@@ -106,7 +164,12 @@ class CoverAnimator:
                 if budget not in grids:
                     middle = any(
                         m is not None and n == budget and m.channels == 768
-                        for m, n in ((self.head, self.budget), (activity, 576), (surface, detail))
+                        for m, n in (
+                            (self.head, self.budget),
+                            (activity, 576),
+                            (surface, detail),
+                            (self.choice, detail),
+                        )
                     )
                     grid = grid_size(image.size, budget)
                     if studio and self.depth is not None and detail == budget:
@@ -127,12 +190,28 @@ class CoverAnimator:
 
                 pixels = torch.from_numpy(inputs(image, 576)["pixels"]).to(self.device)
                 evidence.activity = activity(get(576)[None], pixels)[0].cpu().numpy()
+                if self.response is not None:
+                    evidence.response = self.response(get(576)[None], pixels)[0].sigmoid().cpu().numpy()
             if surface is not None:
                 features = get(detail)
                 regions, score = surface(features.flatten(1).T[None])
                 maps = regions[0].T.sigmoid().reshape(-1, *features.shape[1:]).cpu().numpy()
                 evidence.surfaces = dict(zip(SURFACES, maps, strict=True))
                 evidence.set_context(score[0].cpu().numpy() * 3 - 12, "student")
+                if self.choice is not None:
+                    evidence.choices = self.choice(features[None])[0].cpu().numpy()
+                if self.actors is not None:
+                    from .cinema.roles import ROLES
+
+                    areas = self.actors(features.flatten(1).T[None])[0]
+                    maps = areas.T.reshape(-1, *features.shape[1:]).cpu().numpy()
+                    evidence.actors = dict(zip(ROLES, maps, strict=True))
+                if self.details is not None:
+                    from .cinema.roles import DETAILS
+
+                    pieces = self.details(features.flatten(1).T)
+                    maps = pieces.T.reshape(-1, *features.shape[1:]).cpu().numpy()
+                    evidence.details = dict(zip(DETAILS, maps, strict=True))
             return output, materials, evidence
 
     def animate(
@@ -149,14 +228,22 @@ class CoverAnimator:
         frame_workers=1,
         studio=False,
         context=True,
+        progress=None,
+        frame_progress=None,
+        web=False,
     ):
+        """Stage callbacks and optional (submitted frames, total) callbacks run on the caller thread."""
         count = round(seconds * fps)
         if count < 2 or fps < 1:
             raise ValueError("Choose a duration and frame rate giving at least two frames")
+        if not 0 <= strength <= 2:
+            raise ValueError("strength must be in [0, 2]")
         if source.resolve() == dest.resolve():
             raise ValueError("Input and output must be distinct")
+        studio = studio or self.cinema is not None or self.student
+        cuda_device = "cuda:0" if self.cinema is not None else self.device
         if self._cuda is not None:
-            self._cuda.reset_peak_memory_stats(self.device)
+            self._cuda.reset_peak_memory_stats(cuda_device)
         start = perf_counter()
         image = open_rgb(source)
         rgb = display_image(image, side)
@@ -165,15 +252,64 @@ class CoverAnimator:
         decoded = perf_counter()
         if studio and (self.motion_only or not layers):
             raise ValueError("Studio requires materials and layers")
+        if progress:
+            progress("predict")
         output, materials, evidence = self.analyze(image, studio=studio, context=context)
         predicted = perf_counter()
         text = (
             self.guard(working, small_print=studio) if self.guard else np.zeros(working.shape[:2], np.float32)
         )
+        phases = {}
         if studio:
             from .studio.director import build_scene
 
-            loop = build_scene(working, output, materials, text, strength, evidence)
+            if self.cinema is not None:
+                from .cinema.director import compose
+
+                t0 = perf_counter()
+                if progress:
+                    progress("locate")
+                targets = self.cinema.locate(image)
+                t1 = perf_counter()
+                if progress:
+                    progress("segment")
+                regions = self.cinema.segment(Image.fromarray(working), targets)
+                t2 = perf_counter()
+                if progress:
+                    progress("compose")
+                advice = self.cinema.suggest_motion(image)
+                t3 = perf_counter()
+                loop = compose(
+                    working,
+                    output,
+                    materials,
+                    text,
+                    strength,
+                    evidence,
+                    regions,
+                    self.cinema.fill,
+                    advice=advice,
+                )
+                phases = {
+                    "locate_s": t1 - t0,
+                    "segment_s": t2 - t1,
+                    "choice_s": t3 - t2,
+                    "compose_s": perf_counter() - t3,
+                }
+            elif self.student:
+                from .cinema.student import build_student
+
+                if progress:
+                    progress("compose")
+                loop = build_student(working, output, materials, text, strength, evidence)
+            else:
+                if progress:
+                    progress("compose")
+                loop = build_scene(working, output, materials, text, strength, evidence)
+            if self.cinema is not None or self.student:
+                from .cinema.print_light import pin_print
+
+                pin_print(loop, self.guard)
             if working is not rgb:
                 loop.preview = rgb
                 loop.info["working_size"] = [working.shape[1], working.shape[0]]
@@ -185,7 +321,9 @@ class CoverAnimator:
             subject = plan.subject
             cutout = plan.cutout
         planned = perf_counter()
-        write_loop(loop, dest, count, fps, workers=frame_workers)
+        if progress:
+            progress("render")
+        write_loop(loop, dest, count, fps, workers=frame_workers, web=web, progress=frame_progress)
         done = perf_counter()
         if save_maps:
             maps = {"prediction": output, "detected_text": text}
@@ -195,11 +333,21 @@ class CoverAnimator:
                     maps["matte"] = loop.matte
                 if evidence.activity is not None:
                     maps["activity"] = evidence.activity
+                if evidence.response is not None:
+                    maps["response"] = evidence.response
+                if self.student:
+                    maps["choices"] = evidence.choices
+                    maps.update({"actor_" + k: v for k, v in evidence.actors.items()})
+                    maps.update({"part_" + k: v for k, v in evidence.details.items()})
                 maps.update({"material_" + k: v for k, v in evidence.surfaces.items()})
                 maps.update({"score_" + k: v for k, v in evidence.concepts.items()})
             else:
                 maps.update(
-                    flow=plan.flow, sway=plan.sway, ripple=plan.ripple, guard=plan.guard, light=plan.light
+                    flow=plan.flow,
+                    sway=plan.sway,
+                    ripple=plan.ripple,
+                    guard=plan.guard,
+                    light=plan.light,
                 )
             if cutout is not None:
                 maps["cutout"] = cutout
@@ -207,6 +355,14 @@ class CoverAnimator:
                 import cv2
 
                 for name, field in maps.items():
+                    if name == "region_masks":
+                        maps[name] = np.stack(
+                            [
+                                cv2.resize(m, rgb.shape[:2][::-1], interpolation=cv2.INTER_NEAREST)
+                                for m in field
+                            ]
+                        )
+                        continue
                     if np.shape(field) == working.shape[:2]:
                         maps[name] = cv2.resize(field, rgb.shape[:2][::-1], interpolation=cv2.INTER_AREA)
             np.savez_compressed(dest.with_suffix(".maps.npz"), **maps)
@@ -224,12 +380,13 @@ class CoverAnimator:
             "text_detector": bool(self.guard),
             "device": str(self.device),
             "runtime": "onnxruntime" if self._lite is not None else "torch",
+            **({"cinema": {"device": cuda_device, **phases}} if phases else {}),
             "decode_s": decoded - start,
             "predict_s": predicted - decoded,
             "plan_s": planned - predicted,
             "render_encode_s": done - planned,
             "total_s": done - start,
-            "peak_mib": self._cuda.max_memory_allocated(self.device) / 2**20
+            "peak_mib": self._cuda.max_memory_allocated(cuda_device) / 2**20
             if self._cuda is not None
             else None,
         }
@@ -239,7 +396,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("images", type=Path, nargs="+")
     parser.add_argument(
-        "--model", type=Path, required=True, help="Directory with head.safetensors or motion.onnx"
+        "--model",
+        type=Path,
+        required=True,
+        help="Directory with head.safetensors or motion.onnx",
     )
     parser.add_argument("--encoder", type=Path, help="Local DINOv2 Small directory")
     parser.add_argument("--out", type=Path, default=Path("outputs/cover-motion"))
@@ -248,28 +408,62 @@ def main():
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--fps", type=int, default=16)
     parser.add_argument(
-        "--frame-workers", type=int, choices=(1, 2, 3, 4), default=1, help="CPU rendering threads per loop"
+        "--frame-workers",
+        type=int,
+        choices=(1, 2, 3, 4),
+        default=1,
+        help="CPU rendering threads per loop",
     )
     parser.add_argument("--strength", type=float, default=1)
     parser.add_argument("--motion-only", action="store_true", help="Disable the optional material model")
     parser.add_argument("--no-layers", action="store_true", help="Use a single warp without cutouts")
+    parser.add_argument(
+        "--web", action="store_true", help="Encode a smaller streaming copy in place of the master"
+    )
     parser.add_argument("--save-maps", action="store_true", help="Save control maps next to each loop")
     parser.add_argument(
-        "--studio", action="store_true", help="Infer the composition and animate related parts together"
+        "--studio",
+        action="store_true",
+        help="Infer the composition and animate related parts together",
     )
     parser.add_argument(
         "--compact",
         action="store_true",
         help="Use the distilled scene estimate without the optional vision tower",
     )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--cinema",
+        type=Path,
+        metavar="DIRECTORY",
+        help="Use local visual grounding and segmented layers (implies --studio)",
+    )
+    modes.add_argument(
+        "--student",
+        action="store_true",
+        help="Use the distilled motion choice head and Cinema renderer without a vision generator (implies --studio)",
+    )
+    parser.add_argument(
+        "--low-memory",
+        action="store_true",
+        help="Quantize the Cinema language model to NF4 during loading",
+    )
     args = parser.parse_args()
-    if args.studio and (args.motion_only or args.no_layers):
+    if args.low_memory and not args.cinema:
+        parser.error("--low-memory requires --cinema")
+    if (args.studio or args.cinema or args.student) and (args.motion_only or args.no_layers):
         parser.error("--studio requires materials and layers")
     if len({p.stem.casefold() for p in args.images}) != len(args.images):
         parser.error("Use distinct filename stems for a batch")
     start = perf_counter()
     animator = CoverAnimator(
-        args.model, device=args.device, encoder=args.encoder, motion_only=args.motion_only
+        args.model,
+        device=args.device,
+        encoder=args.encoder,
+        motion_only=args.motion_only,
+        cinema=args.cinema,
+        low_memory=args.low_memory,
+        student=args.student,
     )
     print(json.dumps({"load_s": perf_counter() - start}), flush=True)
     for path in args.images:
@@ -285,5 +479,6 @@ def main():
             strength=args.strength,
             layers=not args.no_layers,
             save_maps=args.save_maps,
+            web=args.web,
         )
         print(json.dumps(report, ensure_ascii=False), flush=True)
