@@ -12,7 +12,7 @@ from inference.cover_motion.activity import DynamicsHead, load_activity, save_ac
 from inference.cover_motion.animate import CoverAnimator
 from inference.cover_motion.cinema.director import Direction, compose
 from inference.cover_motion.cinema.garment import garment
-from inference.cover_motion.cinema.graphics import light_source
+from inference.cover_motion.cinema.graphics import WheelScene, light_source
 from inference.cover_motion.cinema.grounding import (
     Region,
     Suggestion,
@@ -26,6 +26,7 @@ from inference.cover_motion.cinema.select import animal_scene, object_scene
 from inference.cover_motion.cinema.vision import agreement
 from inference.cover_motion.cinema.weather import envelopes
 from inference.cover_motion.evidence import Evidence
+from inference.cover_motion.studio.water import TideScene
 from inference.tests.test_studio import blank
 
 
@@ -105,6 +106,75 @@ class RegionTests(unittest.TestCase):
 
 
 class LayerTests(unittest.TestCase):
+    def test_a_hand_connected_to_an_arm_is_not_a_floating_prop(self):
+        rgb = np.full((200, 200, 3), 80, np.uint8)
+        pred, text, fields = blank(200, 200)
+        palm = np.zeros_like(text, np.uint8)
+        palm[50:112, 65:118] = 1
+        arm = np.zeros_like(palm)
+        arm[110:, 70:100] = 1
+        hand = Region(Suggestion("hand", (0.3, 0.25, 0.6, 0.56), "float"), palm, 0.9)
+        limb = Region(Suggestion("forearm", (0.35, 0.55, 0.5, 1), "protect"), arm, 0.92)
+        s = Direction(rgb, pred, fields, text, Evidence())
+        self.assertIsNone(object_scene(s, [hand, limb], 1, Inpaint()))
+        self.assertEqual(object_scene(s, [hand], 1, Inpaint()).name, "suspended-object")
+
+    def test_intersecting_foreground_keeps_its_contour_across_a_disc(self):
+        rgb = np.full((190, 190, 3), 58, np.uint8)
+        pred, text, fields = blank(190, 190)
+        motif = np.zeros_like(text, np.uint8)
+        motif[82:99, 42:134] = 1
+        rgb[motif > 0] = (236, 58, 216)
+        part = Region(Suggestion("animal", (0.2, 0.4, 0.7, 0.6), "breathe"), motif, 0.90)
+        s = Direction(rgb, pred, fields, text, Evidence())
+        circle = (1.3, 95, 95, 39, 1)
+        self.assertEqual(WheelScene(s, 1, circle).name, "dial")
+        scene = WheelScene(s, 1, circle, [part])
+        self.assertEqual(scene.name, "radial-light")
+        for phase in (0, 0.27, 0.62):
+            frame = scene.frame(phase).astype(int)
+            np.testing.assert_array_equal(frame[:, :, 0] - frame[:, :, 1] > 50, motif > 0)
+        self.assertTrue(np.any(scene.frame(0.27) != scene.frame(0.63)))
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_visible_flame_uses_one_burner_and_no_sparks_on_a_wick(self):
+        rgb = np.full((220, 220, 3), 33, np.uint8)
+        pred, text, fields = blank(220, 220)
+        flame = np.zeros_like(text, np.uint8)
+        cv2.ellipse(flame, (100, 88), (7, 30), 0, 0, 360, 1, -1)
+        rgb[flame > 0] = (169, 140, 86)
+        r = Region(Suggestion("candle flame", (0.4, 0.2, 0.53, 0.6), "flicker"), flame, 0.94)
+        scene = compose(rgb, pred, fields, text, 1, Evidence(), [r, r], Inpaint(), advice={"motion": "flame"})
+        self.assertEqual(scene.info["plumes"], 1)
+        self.assertEqual(scene.info["embers"], 0)
+        self.assertTrue(np.any(scene.frame(0.15)[57:90] != scene.frame(0.8)[57:90]))
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_a_vessel_can_pitch_without_freezing_the_rest_of_the_water(self):
+        rgb = np.full((200, 200, 3), 80, np.uint8)
+        pred, text, fields = blank(200, 200)
+        fields["water"][:] = 0.88
+        mask = np.zeros_like(text, np.uint8)
+        mask[59:103, 80:121] = 1
+        rgb[mask > 0] = 222
+        rgb[140::6] = 144
+        scene = TideScene(Direction(rgb, pred, fields, text, Evidence()), 1)
+        scene.carry(mask)
+        a, b = scene.frame(0.10), scene.frame(0.45)
+        self.assertTrue(np.any(a[50:118] != b[50:118]))
+        self.assertTrue(np.any(a[150:] != b[150:]))
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_a_title_touching_a_photo_does_not_make_its_margins_clouds(self):
+        rgb = np.full((200, 200, 3), 243, np.uint8)
+        rgb[39:183, 20:180] = 121
+        rgb[14:46, 79:123] = 8
+        pred, text, fields = blank(200, 200)
+        s = Direction(rgb, pred, fields, text, Evidence())
+        fixed, free = envelopes(s, [])
+        self.assertTrue(fixed[:, :19].all() and fixed[:, 181:].all())
+        self.assertGreater(free[102, 102], 0.95)
+
     def test_moving_eye_inside_a_title_keeps_bright_letter_strokes(self):
         image = np.full((184, 208, 3), 22, np.uint8)
         area = np.zeros(image.shape[:2], np.uint8)

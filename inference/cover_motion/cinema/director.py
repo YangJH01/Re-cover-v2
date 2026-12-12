@@ -6,6 +6,8 @@ import numpy as np
 from ..studio.ambient import ambient
 from ..studio.core import patch
 from ..studio.director import Signals, principal
+from ..studio.flame import FlameScene
+from ..studio.water import TideScene
 from .featured import dripping_paint, enrich
 from .garment import garment
 from .graphics import (
@@ -76,17 +78,19 @@ def artwork(s, regions, strength):
             if any(np.mean(subject.mask[area]) > 0.05 for subject in faces):
                 continue
             if count >= 4 or (r < 0.22 * min(s.grid) and not find(regions, "planet globe")):
-                return WheelScene(s, strength, circle)
+                return WheelScene(s, strength, circle, regions)
         if s.score("circle", "sphere") > 0.5 and s.score("abstract") > 0.31:
             disk = color_disk(image)
             if disk is not None:
                 _, cx, cy, r, _ = disk
                 y, x = np.ogrid[: image.shape[0], : image.shape[1]]
                 if s.guard[(x - cx) ** 2 + (y - cy) ** 2 < r * r].mean() < 0.045:
-                    return WheelScene(s, strength, disk)
+                    return WheelScene(s, strength, disk, regions)
     thumb = image[::4, ::4].astype(np.float32)
     flat = (abs(thumb - np.median(thumb, (0, 1))).max(2) < 36).mean()
-    if flat > 0.58 and (s.detected.mean() > 0.12 or s.score("type") > 0.6):
+    if (flat > 0.58 and (s.detected.mean() > 0.12 or s.score("type") > 0.6)) or (
+        find(regions, "geometric polygon diagram") and s.score("line") > 0.40
+    ):
         return RadianceScene(s, strength, "ink-light", regions)
     if s.score("glow") > 0.35 and (s.peak("building") > 0.3 or find(regions, "streetlight sign lamp neon")):
         return RadianceScene(s, strength, "street-lights", regions)
@@ -124,6 +128,26 @@ def direct(s, regions, strength, fill):
         "wind-hair",
     ):
         return enrich(scene, s, regions, fill)
+    if s.intent == "flame" and find(regions, "candle wick"):
+        sources = []
+        for part in find(regions, "flame fire"):
+            mask = part.mask
+            box = cv2.boundingRect(mask)
+            if not (part.quality > 0.65 and 0.0003 < mask.mean() < 0.08 and box[3] > box[2]):
+                continue
+            if s.guard[mask > 0].mean() > 0.15 or any(np.any(mask & other) for other, _ in sources):
+                continue
+            sources.append((mask, box))
+        if sources:
+            return FlameScene(s, strength, sources, candle=True)
+    if scene.name == "tide" and isinstance(scene, TideScene) and s.intent == "water":
+        for boat in find(regions, "ship boat sailboat kayak canoe"):
+            if boat.quality < 0.68 or not 0.002 < boat.mask.mean() < 0.20:
+                continue
+            x, y, w, h = cv2.boundingRect(boat.mask)
+            if min(x, y, scene.w - x - w, scene.h - y - h) > 16 * s.unit:
+                scene.carry(boat.mask)
+                return scene
     lamp = light_source(s, regions, strength)
     if lamp is not None:
         return lamp
@@ -133,7 +157,7 @@ def direct(s, regions, strength, fill):
     if scene.name == "solar-bands" and s.score("circle") > 0.42:
         rings = [circle for circle in circle_evidence(s.image) if circle[-1] >= 5 and circle[0] >= 1.21]
         if rings:
-            return WheelScene(s, strength, rings[0])
+            return WheelScene(s, strength, rings[0], regions)
     if scene.name == "rising-smoke" and not find(regions, "raindrop rain"):
         return scene
     if scene.name == "feather" and not find(regions, "smoke vapor mist"):

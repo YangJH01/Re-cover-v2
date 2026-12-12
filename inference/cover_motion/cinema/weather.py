@@ -22,6 +22,31 @@ def envelopes(s, regions):
         if (rigid(r) or has(r, "person man woman boy girl human animal car boat")) and r.mask.mean() < 0.65
     ]
     fixed = union(anchors) if anchors else np.zeros(s.guard.shape, np.uint8)
+    # A foreground trunk is anchored even when a coarse foliage patch spans
+    # the entire forest. Recover adjacent slender trunks from the original.
+    trunks = find(regions, "trunk")
+    if trunks and s.score("forest") > 0.35:
+        gray = cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)
+        ridges = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel(8 * s.unit))
+        height = max(3, round(27 * s.unit))
+        vertical = cv2.morphologyEx(
+            (ridges > 12).astype(np.uint8), cv2.MORPH_OPEN, np.ones((height, 1), np.uint8)
+        )
+        fixed = np.maximum(fixed, np.maximum(union(trunks), vertical))
+    # When a title touches an inset photograph, its connected component extends
+    # beyond the frame. Estimate the four edges from sustained rows and columns.
+    im = s.image
+    corners = im[:: im.shape[0] - 1, :: im.shape[1] - 1].reshape(-1, 3).astype(np.float32)
+    paper = np.median(corners, axis=0)
+    if np.min(paper) > 195 and np.abs(corners - paper).max() < 12:
+        inside = np.abs(im - paper).max(2) > 25
+        x = np.flatnonzero(inside.mean(0) > 0.38)
+        y = np.flatnonzero(inside.mean(1) > 0.38)
+        if x.size and y.size and min(x[0], y[0], im.shape[1] - x[-1], im.shape[0] - y[-1]) > 8 * s.unit:
+            window = np.zeros_like(fixed)
+            window[y[0] : y[-1] + 1, x[0] : x[-1] + 1] = 1
+            if window.mean() > 0.21 and inside[window > 0].mean() > 0.82:
+                fixed = np.maximum(fixed, 1 - window)
     fixed = cv2.dilate(fixed, kernel(max(1, 1.8 * s.unit)))
     limit = fixed.astype(np.float32)
     limit = np.maximum(limit, smooth(s.field("building"), 0.28, 0.67))
@@ -75,7 +100,7 @@ class WeatherScene(Scene):
         sky = signal(s, "sky", 0.14, 0.65)
         canopy = signal(s, "foliage", 0.12, 0.5)
         shapes = find(regions, "leaf leaves foliage branch branches tree frond grass")
-        shapes = [r for r in shapes if r.mask.mean() < 0.58]
+        shapes = [r for r in shapes if r.mask.mean() < 0.58 and not has(r, "trunk")]
         if shapes:
             canopy = np.maximum(canopy, blur(union(shapes).astype(np.float32), max(1, 4 * u)))
         hard = signal(s, "mountain", 0.26, 0.61)

@@ -109,13 +109,27 @@ def color_disk(image):
     return 1.0, round(x), round(y), round(r), 1
 
 
+def crosses_rim(regions, circle):
+    """A circular contour inside a drawing need not be an independent layer."""
+    _, x, y, radius, _ = circle
+    for item in regions:
+        if item.quality < 0.63 or not 0.0005 < item.mask.mean() < 0.76:
+            continue
+        iy, ix = np.nonzero(item.mask)
+        distance = np.hypot(iy - y, ix - x)
+        if (distance < 0.98 * radius).mean() > 0.10 and (distance > 1.02 * radius).mean() > 0.10:
+            return True
+    return False
+
+
 class WheelScene(Scene):
     """Rotate a round motif inside its printed outline and move reflection across the rim."""
 
-    def __init__(self, s, strength, circle):
+    def __init__(self, s, strength, circle, regions=()):
         super().__init__(s.image, strength, "dial", s.guard)
         score, cx, cy, r, count = circle
-        spin = count >= 5 and r > 0.28 * min(self.h, self.w)
+        self.fixed = crosses_rim(regions, circle)
+        spin = not self.fixed and count >= 5 and r > 0.28 * min(self.h, self.w)
         clear = False
         if spin:
             # The radial score usually sees the last dark *centerline*. On flat
@@ -156,9 +170,33 @@ class WheelScene(Scene):
         self.pulse = tau * self.ratio * 1.6
         self.halo = np.exp(-((self.ratio - 1) ** 2) / 0.031)
         self.extra = {"ring": self.halo}
+        if self.fixed:
+            # Keep the geometry of intersecting layers intact. Move light only
+            # on the visible face of the disk and the fine lines at its edge.
+            self.name = "radial-light"
+            self.matte = None
+            for part in find(regions, "circle disk disc sun ring"):
+                area = part.mask > 0
+                if (
+                    area.any()
+                    and (self.ratio[area] < 1.04).mean() > 0.89
+                    and (area[self.ratio < 1].mean() > 0.28)
+                ):
+                    self.control *= blur(part.mask.astype(np.float32), max(0.65, 1.5 * self.unit))
+                    break
+            self.control = np.maximum(self.control, 0.32 * self.halo)
+            self.info["fixed_contour"] = True
 
     def draw(self, p, a):
         amp = self.strength
+        if self.fixed:
+            turn = self.phi - a - 0.38 * self.ratio
+            spoke = (0.5 + 0.5 * np.cos(turn)) ** 10
+            ripple = 0.5 + 0.5 * np.sin(self.pulse - 3 * a)
+            gain = amp * self.control * smooth(self.ratio, 0, 0.12)
+            rgb = self.image.astype(np.float32)
+            rgb *= 1 - (gain * (0.05 + 0.14 * ripple) * (1 - spoke))[..., None]
+            return rgb + (255 - rgb) * (gain * (0.45 * spoke + 0.07 * ripple))[..., None]
         # Continuous spin must complete an integer turn. Use a periodic arc at lower strengths.
         turn = a if self.spin and amp >= 0.8 else (0.56 * sin(a) - 0.07 * sin(2 * a)) * amp
         c, d = cos(turn), sin(turn)
@@ -427,6 +465,20 @@ class RadianceScene(Scene):
         self.strokes = kind == "ink-light"
         if self.strokes:
             mask = (ink > 0.53).astype(np.uint8)
+            # Thin, low-contrast geometry on a gradient can be less distant
+            # from the median than an empty corner. Isolate the local strokes.
+            shapes = [
+                item
+                for item in find(parts, "geometric star polygon diagram")
+                if 0.02 < item.mask.mean() < 0.57
+            ]
+            if shapes and s.score("line") > 0.40:
+                support = cv2.dilate(union(shapes), kernel(5 * u))
+                local = np.abs(rgb - blur(rgb, max(1, 2.4 * u))).max(2)
+                thin = (local > 11).astype(np.uint8) & support
+                if thin.mean() > 0.003 and thin.sum() < 0.42 * support.sum():
+                    mask = cv2.dilate(thin, kernel(u))
+                    self.info["local_strokes"] = True
             self.carrier = blur(mask.astype(np.float32), max(0.4, 0.75 * u))
             self.path = tau * (0.83 * self.x / self.w + 0.48 * self.y / self.h)
             self.rim = edge_travel(mask, u, self.path)

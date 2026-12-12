@@ -140,9 +140,11 @@ def object_scene(s, parts, strength, fill):
             return group("pendulum", [item])
 
     hand = [r for r in moving if has(r, "hand palm") and not has(r, "tree frond leaf leaves palmleaf plant")]
-    if hand and all(free(r) and r.action == "float" for r in hand):
+    arms = find(parts, "arm forearm wrist sleeve")
+    attached = bool(hand and arms and np.any(cv2.dilate(union(hand), kernel(6 * s.unit)) & union(arms)))
+    if hand and not attached and all(free(r) and r.action == "float" for r in hand):
         return group("suspended-object", hand)
-    if hand and len(hand) == 1 and not free(hand[0]) and hand[0].mask.mean() > 0.07:
+    if not attached and len(hand) == 1 and not free(hand[0]) and hand[0].mask.mean() > 0.07:
         return group("palm", hand)
 
     petals = [
@@ -179,6 +181,13 @@ def object_scene(s, parts, strength, fill):
             "feather balloon cup teacup sphere lantern island planet bottle umbrella paper boat leaf ship orb heart fruit apple pear banana lemon orange",
         )
     ]
+    # An isolated translation breaks repeated motifs, especially if one also
+    # forms part of a word. Keep the full pattern for the lighting pass.
+    if len(floating) > 1 and any(
+        words(other) & words(floating[0]) and not np.any(other.mask & floating[0].mask)
+        for other in floating[1:]
+    ):
+        return None
     if floating:
         return group("suspended-object", floating[:1])
     return None

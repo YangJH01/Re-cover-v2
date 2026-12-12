@@ -97,14 +97,20 @@ class TideScene(Scene):
                 and s.field("figure")[group > 0].mean() > 0.085
                 and y + c > upper
             ):
-                # Maintain a coherent pose on a moving surface. Motion dies
-                # away in the surrounding water instead of bending the oar.
-                distance = cv2.distanceTransform(1 - group, cv2.DIST_L2, 5)
-                self.raft = (1 - smooth(distance, 4 * u, (24 + 15 * strength) * u)) * (1 - self.guard)
-                self.cx, self.cy = x + b * 0.5, y + c * 0.70
-                self.control = np.maximum(self.control, self.raft)
-                self.extra["rider"] = self.raft
-                self.name = "afloat"
+                self.carry(group)
+
+    def carry(self, group):
+        # Maintain a coherent pose on a moving surface. Motion dies
+        # away in the surrounding water instead of bending the oar.
+        x, y, b, c = cv2.boundingRect(group)
+        distance = cv2.distanceTransform(1 - group, cv2.DIST_L2, 5)
+        self.raft = (1 - smooth(distance, 4 * self.unit, (24 + 15 * self.strength) * self.unit)) * (
+            1 - self.guard
+        )
+        self.cx, self.cy = x + b * 0.5, y + c * 0.70
+        self.control = np.maximum(self.control, self.raft)
+        self.extra["rider"] = self.raft
+        self.name = "afloat"
 
     def draw(self, p, angle):
         u = self.strength * self.unit
