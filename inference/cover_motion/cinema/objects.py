@@ -91,6 +91,38 @@ class FoldedWing(Scene):
         return result
 
 
+def trace_tips(image, mask, u):
+    # A thin tip may extend past the semantic proposal. Follow the local
+    # luminance contrast only where it is connected to this silhouette.
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    x, _, w, _ = cv2.boundingRect(mask)
+    axis = np.arange(mask.shape[1])
+    ends = np.abs(axis - (x + w / 2)) > 0.22 * w
+    inset = mask[:, ends]
+    rim = cv2.dilate(mask, kernel(8 * u)) - cv2.dilate(mask, kernel(4 * u))
+    if not inset.any() or not rim[:, ends].any():
+        return mask
+    base = np.median(gray[:, ends][inset > 0])
+    background = np.median(gray[:, ends][rim[:, ends] > 0])
+    if abs(background - base) < 42:
+        return mask
+    zone = cv2.dilate(mask, kernel(max(3, 0.093 * w)))
+    threshold = background + 0.23 * (base - background)
+    ink = gray < threshold if base < background else gray > threshold
+    tips = np.uint8(ink & (zone > 0) & ends[None, :])
+    _, ids = cv2.connectedComponents(tips)
+    contact = np.bincount(ids[mask > 0])
+    attach = np.flatnonzero(contact > max(2, 4 * u * u))
+    return np.maximum(mask, np.uint8(np.isin(ids, attach[attach > 0])))
+
+
+def sky_plate(image, mask, margin):
+    # Diffuse the cloud colours across a slender gap. Copying the nearest
+    # colour leaves a visible seam where the two sides of the gap meet.
+    hole = cv2.dilate(mask, kernel(max(1, margin - 1)))
+    return cv2.inpaint(image, hole, max(2, 0.67 * margin), cv2.INPAINT_NS).astype(np.float32)
+
+
 class ObjectScene(Scene):
     def __init__(self, s, strength, kind, parts, fill, *, wing=None):
         super().__init__(s.image, strength, kind, s.guard)
@@ -98,6 +130,12 @@ class ObjectScene(Scene):
         mask = clean(union(parts), u)
         if kind == "pendulum":
             mask = narrow_part(self.image, mask)
+        if wing is not None:
+            _, _, width, height = cv2.boundingRect(mask)
+            if width > 3.1 * height:
+                mask = trace_tips(self.image, mask, u)
+                if getattr(fill, "path", None) is None:
+                    fill = sky_plate
         self.matte = mask
         self.cutout = mask
         self.plate, self.rgba = matte(self.image, mask, fill)
@@ -106,7 +144,7 @@ class ObjectScene(Scene):
         self.cx, self.cy = float(x.mean()), float(y.mean())
         self.span = max(8, self.bw, self.bh)
         self.control = self.rgba[:, :, 3].copy()
-        self.attached = kind in ("pendulum", "stem", "palm")
+        self.attached = kind in ("pendulum", "stem", "palm", "perched")
         if kind in ("buoyant", "suspended-object", "hover", "swim"):
             self.guard = s.guard * (1 - cv2.dilate(mask, kernel(max(3, 5 * u))))
         # Strength is affected by the learned motion tendency; the joint geometry stays fixed.
@@ -126,7 +164,8 @@ class ObjectScene(Scene):
         self.wing = None
         self.type_clearance = 1.0
         self.pinned = 1.0
-        if wing is not None:
+        self.paired = wing is not None and self.spread_wings(wing.mask)
+        if wing is not None and not self.paired:
             self.install_wing(wing.mask)
         if self.attached:
             self.socket(mask)
@@ -139,7 +178,12 @@ class ObjectScene(Scene):
         x, y, w, h = self.x0, self.y0, self.bw, self.bh
         xs = self.x[self.bounds]
         ys = self.y[self.bounds]
-        if self.name == "pendulum":
+        if self.name == "perched":
+            # Pivot at the support under the chest, not the lowest tail feather.
+            self.pivot = (self.cx, y + 0.65 * h)
+            self.axis = (0, -1)
+            self.along = np.clip((self.pivot[1] - ys) / max(1, 0.65 * h), 0, 1)
+        elif self.name == "pendulum":
             # Narrow dangling shapes are suspended from the top.
             self.pivot = (self.cx, y + 0.035 * h)
             self.along = np.clip((ys - y) / h, 0, 1)
@@ -187,6 +231,46 @@ class ObjectScene(Scene):
             self.along = np.clip(((xs - self.pivot[0]) * ax + (ys - self.pivot[1]) * ay) / length, 0, 1)
         self.free = smooth(self.along, 0.045, 1.03)
         self.info["anchor"] = [round(v, 1) for v in self.pivot]
+
+    def spread_wings(self, mask):
+        """A frontal silhouette has two tapering spans and a thick central root."""
+        if self.bw < 3.1 * self.bh or self.bw < 45:
+            return False
+        center = self.x0 + 0.5 * self.bw
+        if abs(self.cx - center) > 0.13 * self.bw:
+            return False
+        columns = self.matte.sum(0)[int(self.x0) : int(self.x0 + self.bw)]
+        left, _, body, _, right = [np.mean(group) for group in np.array_split(columns, 5)]
+        if min(left, right) < 0.2 * body or max(left, right) > 0.86 * body:
+            return False
+        tip = np.nonzero(mask)[1]
+        if not tip.size or abs(tip.mean() - center) < 0.12 * self.bw:
+            return False
+        # The network may indicate just the nearer wing. Both tips share a
+        # stroke but neither the centre nor the object it supports may drift.
+        self.jx = center
+        self.info["attachment"] = "paired"
+        self.info["wing_joint"] = [round(center, 2), round(self.cy, 2)]
+        self.reach = np.clip(abs(self.x[self.bounds] - center) / (0.5 * self.bw), 0, 1)
+        self.extra["flight_surface"] = self.control * smooth(abs(self.x - center) / self.bw, 0.10, 0.47)
+        return True
+
+    def glide(self, angle, v):
+        region = self.bounds
+        x, y = self.x[region], self.y[region]
+        phase = 4 * angle - 0.82 * self.reach
+        beat = np.sin(phase) - 0.19 * np.cos(2 * phase)
+        span = x - self.jx
+        root = smooth(self.reach, 0.21, 0.94)
+        lift = v * root * self.reach
+        sx = x + 0.042 * span * lift * beat**2
+        sy = y + 0.048 * self.bw * lift * beat
+        part = sample(self.rgba, sx, sy)
+        part[..., :3] *= (1 + 0.11 * lift * np.cos(phase))[..., None]
+        rgb = self.image.astype(np.float32)
+        layer = over(self.plate[region], part)
+        rgb[region] += (layer - rgb[region]) * smooth(self.reach, 0.14, 0.29)[..., None]
+        return rgb
 
     def install_wing(self, mask):
         wing = clean(mask, self.unit)
@@ -262,7 +346,9 @@ class ObjectScene(Scene):
             return x - self.free * (ax * extension + ay * slide), y - self.free * (
                 ay * extension - ax * slide
             )
-        if self.name == "pendulum":
+        if self.name == "perched":
+            theta = v * (0.055 * sin(2 * a) + 0.041 * sin(a - 0.8) + 0.022 * sin(5 * a - 0.4))
+        elif self.name == "pendulum":
             # Support at the base, with a travelling phase lag and slight elastic recoil.
             theta = (
                 0.16 * np.sin(2 * a - 1.25 * along)
@@ -284,6 +370,8 @@ class ObjectScene(Scene):
     def draw(self, p, angle):
         a = angle
         v = self.strength * self.gain
+        if self.paired:
+            return self.glide(angle, min(v, 1.2))
         region = self.bounds
         x, y = self.x[region], self.y[region]
         scale = v * min(self.unit, self.span / 155)

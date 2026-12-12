@@ -18,9 +18,10 @@ from inference.cover_motion.cinema.actor import (
     save_details,
 )
 from inference.cover_motion.cinema.choice import ChoiceHead, load_choice, save_choice
-from inference.cover_motion.cinema.director import Direction, compose
+from inference.cover_motion.cinema.director import Direction, compose, framed_fabric
+from inference.cover_motion.cinema.featured import dripping_paint, enrich
 from inference.cover_motion.cinema.garment import garment
-from inference.cover_motion.cinema.graphics import WheelScene, light_source
+from inference.cover_motion.cinema.graphics import WheelScene, light_source, moonlight
 from inference.cover_motion.cinema.grounding import (
     Region,
     Suggestion,
@@ -29,15 +30,33 @@ from inference.cover_motion.cinema.grounding import (
 )
 from inference.cover_motion.cinema.matting import Inpaint, matte, narrow_part
 from inference.cover_motion.cinema.objects import folded_span, over
-from inference.cover_motion.cinema.print_light import border, caption_margin, hard_surface, regular_dots
+from inference.cover_motion.cinema.pigment import striped
+from inference.cover_motion.cinema.print_light import (
+    border,
+    caption_margin,
+    hard_surface,
+    inset_window,
+    regular_dots,
+)
 from inference.cover_motion.cinema.roles import DETAILS, ROLES
 from inference.cover_motion.cinema.select import animal_scene, object_scene
 from inference.cover_motion.cinema.shore import crest_angle
-from inference.cover_motion.cinema.silhouette import SilhouetteScene, StreamerScene
-from inference.cover_motion.cinema.student import component_at, motion_hint, proposal_regions, wing_surface
+from inference.cover_motion.cinema.silhouette import SilhouetteScene, StreamerScene, silhouettes
+from inference.cover_motion.cinema.student import (
+    appendage_parts,
+    component_at,
+    covered_disc,
+    motion_hint,
+    paint_parts,
+    proposal,
+    proposal_regions,
+    wing_surface,
+)
 from inference.cover_motion.cinema.vision import CHOICES, agreement
-from inference.cover_motion.cinema.weather import WeatherScene, envelopes
+from inference.cover_motion.cinema.weather import WeatherScene, envelopes, sky_glow
 from inference.cover_motion.evidence import Evidence
+from inference.cover_motion.studio.buoyancy import BuoyancyScene
+from inference.cover_motion.studio.shapes import OrbitScene
 from inference.cover_motion.studio.water import TideScene
 from inference.tests.test_studio import blank
 
@@ -506,6 +525,123 @@ class LayerTests(unittest.TestCase):
         wing[58:86, 41:133] = 1
         self.assertFalse(folded_span(body, wing))
 
+    def test_rain_or_a_window_does_not_make_a_standing_person_float(self):
+        rgb = np.full((204, 230, 3), 114, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["figure"] = np.ones_like(fields["water"])
+        fields["water"].fill(0.28)
+        s = Direction(rgb, pred, fields, text, Evidence(concepts={"rain": 0.0}))
+        mask = np.zeros_like(text, np.uint8)
+        mask[64:147, 84:127] = 1
+        p = Region(Suggestion("person", (0.35, 0.33, 0.53, 0.71), "protect"), mask, 0.96)
+        self.assertIsNone(silhouettes(s, [p], 1))
+        s.context = {"submerged": 0.0}
+        scene = silhouettes(s, [p], 1)
+        self.assertTrue(scene.wet)
+        self.assertTrue(scene.pose[100, 105] > 0.95)
+
+    def test_partial_mask_underwater_cannot_strand_a_hand_on_the_plate(self):
+        rgb = np.full((168, 225, 3), (12, 38, 54), np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["figure"][6:13, 8:17] = 1
+        s = Direction(rgb, pred, fields, text, Evidence())
+        for full in (False, True):
+            scene = BuoyancyScene(rgb, 1, fields, text)
+            mask = scene.matte.copy()
+            if not full:
+                x, _, w, _ = cv2.boundingRect(mask)
+                mask[:, : x + w // 4] = 0
+            body = Region(Suggestion("person", (0.3, 0.3, 0.75, 0.75), "protect"), mask, 0.97)
+            enrich(scene, s, [body], Inpaint())
+            self.assertEqual(scene.plate is not None, full)
+            self.assertEqual(scene.source.shape[2], 4 if full else 3)
+            np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_buildings_keep_the_solar_disc_behind_them(self):
+        rgb = np.full((180, 248, 3), [188, 80, 45], np.uint8)
+        mask = np.zeros(rgb.shape[:2], np.uint8)
+        cv2.circle(mask, (124, 75), 24, 1, -1)
+        rgb[mask > 0] = 248
+        rgb[:, :95] = 12
+        rgb[:, 153:] = 12
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["sky"].fill(0.7)
+        fields["building"] = np.full_like(fields["sky"], 0.7)
+        scene = OrbitScene(Direction(rgb, pred, fields, text, Evidence()), 1, (mask, (124, 75, 24)))
+        self.assertTrue(scene.obstructed)
+        frames = np.stack([scene.frame(t) for t in np.arange(8) / 8])
+        self.assertLess(frames[:, :, :95].max(), 55)
+        self.assertLess(frames[:, :, 153:].max(), 55)
+        self.assertGreater(np.ptp(frames[:, 75, 124, 0]), 20)
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_a_window_contained_in_a_scan_is_not_the_white_paper(self):
+        image = np.full((192, 216, 3), 248, np.uint8)
+        image[:4] = 4
+        image[:, :3] = 4
+        image[41:160, 12:203] = 51
+        image[65:107, 40:56] = 238
+        pred, text, fields = blank(*image.shape[:2])
+        s = Direction(image, pred, fields, text, Evidence())
+        view = border(image)
+        self.assertEqual(cv2.boundingRect(view), (12, 41, 191, 119))
+        self.assertEqual(inset_window(s, view), (40, 65, 16, 42))
+        s.guard[65:107, 40:56] = 1
+        self.assertIsNone(inset_window(s, view))
+
+    def test_crisp_lines_need_repetition_even_with_a_strong_label(self):
+        image = np.full((160, 184, 3), 70, np.uint8)
+        pred, text, fields = blank(*image.shape[:2])
+        s = Direction(image, pred, fields, text, Evidence(concepts={"line": 0.0}))
+        s.intent = "flow"
+        image[80:82] = 245
+        self.assertFalse(striped(s))
+        image[:, 8::12] = 245
+        self.assertTrue(striped(s))
+
+    def test_moonlight_is_anchored_to_a_visible_arc(self):
+        image = np.full((248, 240, 3), 24, np.uint8)
+        pred, text, fields = blank(*image.shape[:2])
+        s = Direction(image, pred, fields, text, Evidence(concepts={"moon": 0.0}))
+        cv2.rectangle(image, (52, 43), (92, 85), (255, 255, 255), 2)
+        self.assertIsNone(moonlight(s, 1))
+        image.fill(24)
+        cv2.circle(image, (65, 66), 26, (235, 235, 235), -1)
+        cv2.circle(image, (74, 60), 26, (24, 24, 24), -1)
+        scene = moonlight(s, 1)
+        self.assertIsNotNone(scene)
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+        self.assertGreater(np.ptp(np.stack([scene.frame(0), scene.frame(0.5)]), axis=0).max(), 20)
+        np.testing.assert_array_equal(scene.frame(0.25)[-24:], image[-24:])
+
+    def test_paired_wings_keep_the_center_and_raise_both_tips(self):
+        image = np.full((184, 288, 3), 209, np.uint8)
+        pred, text, fields = blank(*image.shape[:2])
+        mask = np.zeros_like(text, np.uint8)
+        cv2.ellipse(mask, (144, 87), (108, 7), 0, 0, 360, 1, -1)
+        cv2.circle(mask, (144, 87), 14, 1, -1)
+        image[mask > 0] = (42, 38, 51)
+        wing = mask.copy()
+        wing[:, 115:] = 0
+        parts = [
+            Region(Suggestion(label, (0, 0, 1, 1), action), part, 0.94)
+            for label, action, part in [("bird", "float", mask), ("wing", "flutter", wing)]
+        ]
+        scene = object_scene(Direction(image, pred, fields, text, Evidence()), parts, 1, Inpaint())
+        self.assertEqual(scene.info["attachment"], "paired")
+        a, b = scene.frame(0.09), scene.frame(0.21)
+        np.testing.assert_array_equal(a[:, 135:153], image[:, 135:153])
+        for x in (58, 230):
+            self.assertLess(np.argmin(a[:, x, 0]), np.argmin(b[:, x, 0]))
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_a_narrow_white_border_is_not_part_of_the_print(self):
+        rgb = np.full((220, 210, 3), 250, np.uint8)
+        rgb[12:-13, 13:-10] = (95, 126, 205)
+        mask = border(rgb)
+        self.assertEqual(cv2.boundingRect(mask), (13, 12, 187, 195))
+        self.assertIsNone(border(rgb[12:-13, 13:-10]))
+
     def test_an_inset_with_a_dark_outer_sleeve_preserves_the_mat(self):
         rgb = np.full((150, 160, 3), 41, np.uint8)
         rgb[6:-6, 6:-6] = 248
@@ -582,3 +718,119 @@ class LayerTests(unittest.TestCase):
                 write_loop(scene, video, 10, 5, web=True, progress=cancel)
             self.assertEqual(video.read_bytes(), original)
             self.assertEqual(list(Path(tmp).iterdir()), [video])
+
+    def test_neutral_ink_needs_three_attached_tails_and_retains_their_highlights(self):
+        rgb = np.full((300, 320, 3), (22, 93, 188), np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        rgb[55:135, 50:270] = 143
+        for x in (80, 215):
+            rgb[132:214, x : x + 10] = 143
+        self.assertFalse(paint_parts(rgb))
+        rgb[132:230, 146:158] = 143
+        rgb[168:197, 149:151] = 249
+        parts = paint_parts(rgb)
+        self.assertEqual(len(parts), 2)
+        s = Direction(rgb, pred, fields, text, Evidence())
+        self.assertIsNone(dripping_paint(s, parts, 1, Inpaint()))
+        s.maps["drop"] = np.ones_like(fields["sky"])
+        scene = dripping_paint(s, parts, 1, Inpaint())
+        self.assertEqual(len(scene.parts), 3)
+        self.assertGreater(scene.parts[1].texture.max(), 220)
+        seq = np.stack([scene.frame(i / 10) for i in range(10)])
+        self.assertGreater(np.ptp(seq[:, 210:, 145:159, 0], axis=0).max(), 65)
+        self.assertFalse(np.ptp(seq[:, :, :35], axis=0).any())
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_bezel_outside_a_flag_stays_rigid(self):
+        rgb = np.zeros((200, 244, 3), np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        rgb[30:170, 28:216] = (208, 53, 25)
+        for y in range(40, 166, 20):
+            rgb[y : y + 8, 28:216] = 235
+        s = Direction(rgb, pred, fields, text, Evidence(concepts={"flag": 0.0}))
+        self.assertIsNone(framed_fabric(s, 1))
+        s.maps["flag"] = np.ones_like(fields["sky"])
+        scene = framed_fabric(s, 1)
+        self.assertTrue(scene.info["inset"])
+        samples = np.stack([scene.frame(i / 6) for i in range(6)])
+        self.assertFalse(np.ptp(samples[:, :, :29], axis=0).any())
+        self.assertFalse(np.ptp(samples[:, :31], axis=0).any())
+        self.assertGreater(np.ptp(samples[:, 50:150, 70:180], axis=0).max(), 30)
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_fish_proposal_cannot_take_a_stronger_bird(self):
+        rgb = np.full((136, 240, 3), 165, np.uint8)
+        mask = np.zeros(rgb.shape[:2], np.uint8)
+        mask[63:88, 52:165] = 1
+        fields = {k: np.full((10, 14), z, np.float32) for k, z in (("wing", 1), ("fish", 9), ("bird", 6))}
+        self.assertEqual(appendage_parts(rgb, mask, fields, 1)[0].label, "swimming fish")
+        fields["bird"][:] = 10
+        self.assertFalse(appendage_parts(rgb, mask, fields, 1))
+
+    def test_folded_bird_on_a_perch_keeps_the_contact(self):
+        rgb = np.full((210, 230, 3), 234, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        body = np.zeros_like(text, np.uint8)
+        cv2.ellipse(body, (114, 99), (41, 57), 0, 0, 360, 1, -1)
+        rgb[body > 0] = 45
+        rgb[156:160, 38:215] = 89
+        wing = body.copy()
+        wing[:78] = 0
+        wing[:, :117] = 0
+        fields["foliage"][:] = 1
+        s = Direction(rgb, pred, fields, text, Evidence())
+        regions = [proposal("bird", "float", body, 1), proposal("wing", "flutter", wing, 1)]
+        scene = object_scene(s, regions, 1, Inpaint())
+        self.assertEqual(scene.name, "perched")
+        samples = np.stack([scene.frame(i / 8) for i in range(8)])
+        self.assertFalse(np.ptp(samples[:, 152:], axis=0).any())
+        self.assertGreater(np.ptp(samples[:, :75], axis=0).max(), 50)
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_foreground_crossing_the_disc_does_not_reflect_with_it(self):
+        rgb = np.full((300, 300, 3), 234, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        for r, value in (
+            (110, 48),
+            (107, 165),
+            (100, 102),
+            (96, 156),
+            (40, 95),
+            (32, 148),
+            (23, 56),
+            (16, 214),
+        ):
+            cv2.circle(rgb, (150, 150), r, (value,) * 3, -1)
+        self.assertFalse(covered_disc(rgb))
+        rgb[125:166, 197:284] = (237, 72, 156)
+        parts = covered_disc(rgb)
+        self.assertEqual([p.label for p in parts], ["disc", "sleeve tab"])
+        s = Direction(rgb, pred, fields, text, Evidence())
+        s.intent = "spin"
+        scene = hard_surface(s, parts, 1, None)
+        self.assertEqual(scene.name, "diffraction")
+        seq = np.stack([scene.frame(i / 8) for i in range(8)])
+        self.assertGreater(np.ptp(seq[:, 78:120, 110:190], axis=0).max(), 25)
+        self.assertFalse(np.ptp(seq[:, 125:166, 197:284], axis=0).any())
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_glowing_sky_leaves_the_foreground_and_title_still(self):
+        rgb = np.full((208, 208, 3), 16, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        rgb[36:103] = (14, 171, 94)
+        rgb[48:63, 35:71] = 217
+        text[48:63, 35:71] = 1
+        tree = np.zeros_like(text, np.uint8)
+        tree[70:, 111:126] = 1
+        rgb[tree > 0] = 9
+        fields["sky"][:] = 1
+        s = Direction(rgb, pred, fields, text, Evidence(concepts={"stars": 0.0}))
+        s.intent = "air"
+        parts = [proposal("tree", "sway", tree, 1), proposal("sky", "drift", 1 - tree, 1)]
+        scene = sky_glow(s, parts, 1)
+        self.assertEqual(scene.name, "sky-glow")
+        frames = np.stack([scene.frame(i / 8) for i in range(8)])
+        self.assertGreater(np.ptp(frames[:, 66:89, 62:94], axis=0).max(), 30)
+        self.assertFalse(np.ptp(frames[:, tree > 0], axis=0).any())
+        self.assertFalse(np.ptp(frames[:, 51:60, 40:65], axis=0).any())
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))

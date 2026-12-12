@@ -444,6 +444,96 @@ class SphereScene(Scene):
         return self.orig + (0.71 * shade)[..., None] * self.orig
 
 
+class Moonlight(Scene):
+    """Light an existing crescent and its neighbours, without moving the artwork."""
+
+    def __init__(self, s, strength, moon, stars):
+        super().__init__(s.image, strength, "moonlight", s.guard)
+        self.rgb = s.image.astype(np.float32)
+        u = self.unit
+
+        def haze(sigma):
+            field = blur(moon.astype(np.float32), max(1, sigma * u))
+            return field / max(0.012, float(field.max()))
+
+        self.halo = (0.42 * haze(8) + 0.58 * haze(32)) * (1 - moon)
+        self.spark = np.zeros_like(self.halo)
+        self.phase = np.zeros_like(self.halo)
+        # Restrict flashes to isolated pinpoints. Fine hatching inside the
+        # principal figure should not look like clusters of new stars.
+        rng = np.random.default_rng(331)
+        for x, y in stars:
+            r = max(3, round(11 * u))
+            roi = np.s_[max(0, y - r) : y + r + 1, max(0, x - r) : x + r + 1]
+            d2 = (self.x[roi] - x) ** 2 + (self.y[roi] - y) ** 2
+            power = np.exp(-d2 / max(1, 31 * u**2))
+            self.phase[roi][power > self.spark[roi]] = rng.uniform(0, tau)
+            np.maximum(self.spark[roi], power, out=self.spark[roi])
+        self.info["points"] = len(stars)
+        self.control = np.maximum(self.halo, self.spark)
+        self.extra["source"] = moon
+
+    def draw(self, p, a):
+        phase = 0.5 + 0.5 * cos(a - 0.64)
+        pulse = 0.05 + 0.32 * phase**1.7
+        shine = (0.5 + 0.5 * np.cos(2 * a + self.phase)) ** 9
+        gain = self.strength * (pulse * self.halo + 0.74 * shine * self.spark)
+        return self.rgb + (255 - self.rgb) * np.minimum(1, gain)[..., None]
+
+
+def moonlight(s, strength):
+    if s.score("moon") < 0.5:
+        return None
+    h, w = s.image.shape[:2]
+    u = min(h, w) / 640
+    bright = np.uint8(s.image.min(2) > 175)
+    if bright.mean() > 0.40:
+        return None
+    _, labels, stats, centers = cv2.connectedComponentsWithStats(bright)
+    x, y, a, b, area = stats.T
+    # The concave shape must be an isolated bright mark in the sky.
+    candidate = (
+        (y > 0.04 * h)
+        & (y + b < 0.61 * h)
+        & (x > 0.03 * w)
+        & (x + a < 0.97 * w)
+        & (a > 0.62 * b)
+        & (a < 1.25 * b)
+        & (b > 0.029 * h)
+        & (b < 0.4 * h)
+        & (area > 0.075 * a * b)
+        & (area < 0.46 * a * b)
+    )
+    candidate[0] = False
+    for i in np.argsort(-area * candidate):
+        if not candidate[i]:
+            break
+        moon = np.uint8(labels == i)
+        # In a crescent the bright pixels are on an arc. White lettering and
+        # compact texture flecks normally occupy the centre of their disc.
+        py, px = np.nonzero(moon)
+        (cx, cy), radius = cv2.minEnclosingCircle(np.column_stack([px, py]).astype(np.float32))
+        if (
+            np.hypot(px.mean() - cx, py.mean() - cy) < 0.32 * radius
+            or np.mean(np.hypot(px - cx, py - cy) < 0.5 * radius) > 0.04
+        ):
+            continue
+        if s.guard[moon > 0].mean() > 0.10:
+            continue
+        ring = cv2.dilate(moon, kernel(max(2, 7 * u))) - moon
+        if bright[ring > 0].mean() > 0.07:
+            continue
+        density = cv2.blur(bright.astype(np.float32), (max(3, round(22 * u)),) * 2)
+        points = np.flatnonzero((area > 2 * u**2) & (area < 27 * u**2) & (a < 9 * u) & (b < 9 * u))
+        stars = []
+        for j in points:
+            cx, cy = map(round, centers[j])
+            if density[cy, cx] < 0.058 and not s.guard[cy, cx] and cy < 0.84 * h:
+                stars.append((cx, cy))
+        return Moonlight(s, strength, moon, stars[:180])
+    return None
+
+
 class RadianceScene(Scene):
     """Evolving local light sources selected from existing pigment and contrast."""
 
@@ -475,7 +565,13 @@ class RadianceScene(Scene):
                 for item in find(parts, "geometric star polygon diagram")
                 if 0.02 < item.mask.mean() < 0.57
             ]
-            if (shapes or getattr(s, "student", False)) and s.score("line") > 0.40:
+            # A vignette may be farther from the paper colour than the ink.
+            corners = [
+                a[: max(2, self.h // 10), : max(2, self.w // 10)].mean()
+                for a in (mask, mask[::-1], mask[:, ::-1], mask[::-1, ::-1])
+            ]
+            vignette = min(corners) > 0.35 and mask.mean() < 0.28
+            if vignette or (shapes or getattr(s, "student", False)) and s.score("line") > 0.40:
                 support = cv2.dilate(union(shapes), kernel(5 * u)) if shapes else np.ones_like(mask)
                 local = np.abs(rgb - blur(rgb, max(1, 2.4 * u))).max(2)
                 thin = (local > 11).astype(np.uint8) & support
@@ -483,6 +579,8 @@ class RadianceScene(Scene):
                     mask = cv2.dilate(thin, kernel(u))
                     self.info["local_strokes"] = True
             self.carrier = blur(mask.astype(np.float32), max(0.4, 0.75 * u))
+            if vignette:
+                self.carrier *= 0.59
             self.path = tau * (0.83 * self.x / self.w + 0.48 * self.y / self.h)
             self.rim = edge_travel(mask, u, self.path)
             self.info["contour"] = True

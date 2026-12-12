@@ -117,11 +117,30 @@ def object_scene(s, parts, strength, fill):
     wing = find(useful, "wing")
     if bird and wing:
         body = [r for r in bird if not has(r, "wing")]
+        # Rays painted like feathers can activate both a wing and its surrounding
+        # haze. Cutting out a luminous silhouette leaves a second copy behind.
+        clouds = find(parts, "cloud haze glow")
+        if body and clouds and s.score("light", "glow") > 0.65 and s.score("animal") < 0.10:
+            shape = union(body)
+            if np.sum(shape & union(clouds)) > 0.70 * shape.sum():
+                return None
         if body and free(wing[0]) and any(free(r) for r in body):
             near = cv2.dilate(wing[0].mask, kernel(10 * s.unit))
             if np.any(near & union(body)):
                 shape = wing[0].mask
-                if folded_span(union(body) & (1 - shape), shape) and s.guard[shape > 0].mean() < 0.12:
+                # A downward folded wing under the shoulder need not be
+                # spread in flight. Keep the feet on the perch.
+                whole = union(body)
+                _, top, span, height = cv2.boundingRect(whole)
+                _, start, _, depth = cv2.boundingRect(shape)
+                if (
+                    span < 1.55 * height
+                    and start > top + 0.1 * height
+                    and start + depth > top + 0.90 * height
+                    and s.peak("foliage") > 0.20
+                ):
+                    return group("perched", body)
+                if folded_span(whole & (1 - shape), shape) and s.guard[shape > 0].mean() < 0.12:
                     return FoldedWing(s, strength, shape)
                 return group(
                     "hover",

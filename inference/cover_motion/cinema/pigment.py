@@ -106,6 +106,22 @@ class PigmentScene(Scene):
         return rgb
 
 
+def striped(s):
+    """Require long repeated edges before lighting an entire sheet as line art."""
+    if s.intent != "flow" or s.score("line") <= 0.52:
+        return False
+    gray = cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)
+    gray = cv2.resize(gray, (320, 320), interpolation=cv2.INTER_AREA)
+    dx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0))
+    dy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1))
+    for x, y, axis in ((dx, dy, 0), (dy, dx, 1)):
+        length = ((x > 40) & (x > 1.85 * y)).mean(axis)
+        peaks = (length > 0.32) & (length >= np.roll(length, 1)) & (length > np.roll(length, -1))
+        if peaks.sum() >= 8 and length[peaks].mean() > 0.50:
+            return True
+    return False
+
+
 class GrainScene(Scene):
     """Transport pigment along the local tangent while retaining the paper grain."""
 
@@ -154,7 +170,7 @@ class GrainScene(Scene):
             pigment = (different > 39).astype(np.uint8)
             inside = cv2.distanceTransform(pigment, cv2.DIST_L2, 5)
             zone *= smooth(inside, 2 * u, 15 * u)
-        self.lines = bool(threads) or (s.intent == "flow" and s.score("line") > 0.52)
+        self.lines = bool(threads) or striped(s)
         self.control = zone * (0.18 + 0.82 * focus) * (0.49 + 0.51 * weight) * (0.52 + 0.48 * s.motion)
         self.channel = focus * zone
         self.contrast = smooth(patch(size, np.sqrt(total)), 12, 86)

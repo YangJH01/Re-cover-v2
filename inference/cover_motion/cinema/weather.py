@@ -87,6 +87,56 @@ def translate(field, p):
     )
 
 
+class VeilScene(Scene):
+    """Move a coloured band of light while its dark foreground stays still."""
+
+    def __init__(self, s, strength, band, parts):
+        super().__init__(s.image, strength, "sky-glow", s.guard)
+        u = self.unit
+        self.source = s.image.astype(np.float32)
+        # Keep the trajectory in the sky even at the silhouette of a tree.
+        foreground = find(parts, "tree person house building")
+        if foreground:
+            self.guard = np.maximum(self.guard, union(foreground))
+        edge = cv2.distanceTransform(np.uint8(self.guard < 0.2), cv2.DIST_L2, 5)
+        self.control = blur(band, max(1, 8 * u)) * smooth(edge, u, 24 * u)
+        self.control *= 1 - smooth(self.y / self.h, 0.75, 0.94)
+        self.control *= smooth(np.minimum(self.x, self.w - 1 - self.x), 0, 36 * u)
+        self.power = strength * self.control
+        self.travel = np.minimum(self.power * u, np.maximum(0, edge - 1) / 24)
+        self.phase = tau * (self.x / self.w * 1.26 - 0.46 * self.y / self.h)
+        self.curl = patch((self.w, self.h), noise((150, 150), 194, (4, 4), 4))
+        self.track = tau * (self.x / self.w * 8 - 0.53 * self.y / self.h) + self.curl * 0.64
+
+    def draw(self, p, a):
+        wave = self.phase - a + 0.55 * np.sin(self.phase * 1.6 + 2 * a)
+        fold = np.sin(wave) + 0.44 * np.cos(1.7 * self.phase - 2 * a + 0.42 * self.curl)
+        ray = 0.5 + 0.5 * np.cos(self.track - 2 * a + 1.4 * fold)
+        gain = self.travel
+        x = self.x - gain * (10.0 * fold + 2.5 * self.curl)
+        y = self.y - gain * (16 * np.cos(wave + 0.3) + 7.5 * (ray - 0.5))
+        sample = remap(self.source, x, y)
+        scale = self.power * (0.23 * fold + 0.31 * ray**3 - 0.05)
+        return sample * (1 + scale[..., None])
+
+
+def sky_glow(s, parts, strength):
+    if (
+        s.intent != "air"
+        or s.peak("sky") < 0.38
+        or s.score("stars", "space") < 0.42
+        or not find(parts, "cloud sky")
+    ):
+        return None
+    rgb = s.image.astype(np.float32)
+    if (rgb.max(2) < 44).mean() < 0.38:
+        return None
+    field = smooth(np.ptp(rgb, 2), 20, 100) * smooth(rgb.max(2), 24, 132)
+    if not 0.04 < field.mean() < 0.42:
+        return None
+    return VeilScene(s, strength, field, parts)
+
+
 class WeatherScene(Scene):
     """Large air masses travel past the horizon; anchored foliage bends in gusts."""
 
