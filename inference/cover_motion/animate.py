@@ -85,6 +85,7 @@ class CoverAnimator:
         strength=1.0,
         layers=True,
         save_maps=False,
+        frame_workers=1,
     ):
         count = round(seconds * fps)
         if count < 2 or fps < 1:
@@ -103,7 +104,7 @@ class CoverAnimator:
         plan = make_plan(rgb, output, materials, text, layers=layers)
         loop = Loop(rgb, plan, strength)
         planned = perf_counter()
-        write_loop(loop, dest, count, fps)
+        write_loop(loop, dest, count, fps, workers=frame_workers)
         done = perf_counter()
         if save_maps:
             maps = {
@@ -123,6 +124,7 @@ class CoverAnimator:
             "width": rgb.shape[1],
             "height": rgb.shape[0],
             "frames": count,
+            "frame_workers": frame_workers,
             "fps": fps,
             "subject": plan.subject,
             "cutout": plan.cutout is not None,
@@ -153,6 +155,9 @@ def main():
     parser.add_argument("--size", type=int, default=512, help="Longest output side in pixels")
     parser.add_argument("--seconds", type=float, default=4)
     parser.add_argument("--fps", type=int, default=16)
+    parser.add_argument(
+        "--frame-workers", type=int, choices=(1, 2, 3, 4), default=1, help="CPU rendering threads per loop"
+    )
     parser.add_argument("--strength", type=float, default=1)
     parser.add_argument("--motion-only", action="store_true", help="Disable the optional material model")
     parser.add_argument("--no-layers", action="store_true", help="Use a single warp without cutouts")
@@ -172,6 +177,7 @@ def main():
             side=args.size,
             seconds=args.seconds,
             fps=args.fps,
+            frame_workers=args.frame_workers,
             strength=args.strength,
             layers=not args.no_layers,
             save_maps=args.save_maps,

@@ -10,7 +10,10 @@
 python -m pip install -r inference/cover_motion/requirements.txt
 python -m inference.cover_motion cover.jpg --model my-model --out outputs/loop --save-maps
 python -m inference.cover_motion a.jpg b.png --model my-model --out outputs/hq --size 640 --fps 24 --seconds 4
+python -m inference.cover_motion cover.jpg --model my-model --out outputs/parallel --frame-workers 4
 ```
+
+`--frame-workers`로 한 영상에서 동시에 계산할 프레임 수를 1~4로 지정할 수 있다. 기본은 1이다. 여러 프레임을 함께 계산해도 원화와 제어 지도는 공유하고 인코더에는 시간순으로 보낸다. 대기열의 크기를 스레드 수로 제한한다. 병렬 실행은 추가 메모리와 CPU를 사용하므로 동시에 여러 커버를 처리하는 환경에서는 별도로 측정한다.
 
 모델 디렉터리의 파일은 다음과 같다. 개인 연구 자료 및 그 자료로 학습한 가중치는 Git에 포함하지 않는다.
 

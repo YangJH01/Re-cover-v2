@@ -1,5 +1,7 @@
 """Deterministic RGB rendering from a learned single-image motion plan."""
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from math import tau
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -140,14 +142,28 @@ class Loop:
         result += (self.image - result) * self.guard
         return np.rint(result).clip(0, 255).astype(np.uint8)
 
-    def frames(self, count):
+    def frames(self, count, *, workers=1):
         if count < 2:
             raise ValueError("A loop needs at least two frames")
-        for i in range(count):
-            yield self.frame(i / count)
+        if workers not in (1, 2, 3, 4):
+            raise ValueError("Use one to four frame workers")
+        if workers == 1:
+            for i in range(count):
+                yield self.frame(i / count)
+            return
+        # Each frame reads the same immutable plan. Bound the number of
+        # in-flight frames and send them to the encoder in presentation order.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = deque()
+            for i in range(count):
+                pending.append(pool.submit(self.frame, i / count))
+                if len(pending) == workers:
+                    yield pending.popleft().result()
+            for frame in pending:
+                yield frame.result()
 
 
-def write_loop(loop: Loop, path: Path, count: int, fps: int):
+def write_loop(loop: Loop, path: Path, count: int, fps: int, *, workers=1):
     """Stream frames and replace the destination only after encoding succeeds."""
     if path.suffix.lower() != ".mp4" or count < 2 or fps < 1:
         raise ValueError("Expected .mp4 output, at least two frames, and positive fps")
@@ -178,7 +194,7 @@ def write_loop(loop: Loop, path: Path, count: int, fps: int):
                 "+faststart",
             ],
         ) as writer:
-            for frame in loop.frames(count):
+            for frame in loop.frames(count, workers=workers):
                 writer.append_data(frame)
         video = cv2.VideoCapture(str(pending))
         try:

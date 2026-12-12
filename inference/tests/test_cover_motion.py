@@ -160,6 +160,20 @@ class RenderTests(unittest.TestCase):
                 self.assertFalse(np.array_equal(loop.frame(0.1), loop.frame(0.25)))
                 np.testing.assert_array_equal(Loop(self.image, plan, 0).frame(0.4), self.image)
 
+    def test_parallel_frames_preserve_order_and_drain_final_partial_batch(self):
+        mask = np.zeros_like(self.zero, np.uint8)
+        mask[10:32, 23:41] = 1
+        plan = Plan(
+            self.xy + 0.2, self.zero + 0.8, self.xy, self.zero + 0.5, self.zero, self.zero, mask, "hair"
+        )
+        loop = Loop(self.image, plan)
+        baseline = list(loop.frames(11))
+        for workers in (2, 3, 4):
+            np.testing.assert_array_equal(list(loop.frames(11, workers=workers)), baseline)
+        np.testing.assert_array_equal(list(loop.frames(2, workers=4)), list(loop.frames(2)))
+        with self.assertRaises(ValueError):
+            list(loop.frames(10, workers=0))
+
     def test_negative_evidence_preserves_cutout_and_whole_frame(self):
         mask = np.zeros_like(self.zero, np.uint8)
         mask[15:30, 20:40] = 1
