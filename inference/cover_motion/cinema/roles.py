@@ -24,6 +24,10 @@ ROLES = (
     "fixed",
 )
 
+# A point is labelled with a particular kind of change or with a lock.
+# This vocabulary is independent of the object categories above.
+POINTS = ("water", "air", "wind", "body", "flow", "light", "orbit", "print", "hold")
+
 # These are standardized linear responses, not sigmoid probabilities.
 DETAILS = (
     "wing",

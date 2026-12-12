@@ -41,10 +41,13 @@ class CoverAnimator:
         self._lite = None
         self._cuda = None
         self.context_path = model / "scene.onnx"
+        self.model_dir = model
         self._context = None
         self.motion_only = motion_only
         self.cinema = None
         self.student = student
+        self.intent = None
+        self.advisor = None
         if student and (cinema is not None or motion_only):
             raise ValueError("Use the student with materials and without the Cinema vision model")
         if low_memory and cinema is None:
@@ -54,6 +57,20 @@ class CoverAnimator:
         self._load_predictor(model, device, encoder, motion_only)
         if student and not (self._lite.with_choice if self._lite is not None else self.choice is not None):
             raise ValueError("The student requires an exported motion choice head")
+        if student:
+            from .cinema.intent import FILE, IntentHead
+
+            if (model / FILE).is_file():
+                complete = self._lite.with_details if self._lite is not None else self.details is not None
+                if not complete or not self.context_path.is_file():
+                    raise ValueError("Student intent requires part predictions and scene.onnx")
+                self.intent = IntentHead(model / FILE)
+            from .cinema.advisor import FILE as PROPOSAL, Advisor
+
+            if (model / PROPOSAL).is_file():
+                if not self.context_path.is_file():
+                    raise ValueError("Motion proposals require scene.onnx")
+                self.advisor = Advisor(model)
         if cinema is not None:
             if not (self._lite.with_materials if self._lite is not None else self.material is not None):
                 raise ValueError("Cinema requires material maps")
@@ -98,6 +115,7 @@ class CoverAnimator:
         self.choice = None
         self.actors = None
         self.details = None
+        self.points = None
         self.surface = None
         self.depth = None
         if (
@@ -124,6 +142,12 @@ class CoverAnimator:
                     from .cinema.actor import load_details
 
                     self.details = load_details(model / "details.safetensors", self.device)
+        if self.student and (model / "points-v1.npy").is_file():
+            from .cinema.actor import PointHead
+
+            if self.details is None:
+                raise ValueError("Point instructions require a complete Student model")
+            self.points = PointHead(model / "points-v1.npy").eval().to(self.device)
         if (model / "depth.safetensors").is_file() and self.material is not None:
             from .depth import load_depth
 
@@ -148,6 +172,8 @@ class CoverAnimator:
             if self._context is None:
                 self._context = ContextPredictor(self.context_path)
             evidence.set_context(self._context(image), "vision")
+            if self.intent is not None:
+                evidence.intent = self.intent(evidence)
         return output, materials, evidence
 
     def _predict_torch(self, image, studio, compact):
@@ -169,6 +195,7 @@ class CoverAnimator:
                             (activity, 576),
                             (surface, detail),
                             (self.choice, detail),
+                            (self.points, detail),
                         )
                     )
                     grid = grid_size(image.size, budget)
@@ -212,6 +239,9 @@ class CoverAnimator:
                     pieces = self.details(features.flatten(1).T)
                     maps = pieces.T.reshape(-1, *features.shape[1:]).cpu().numpy()
                     evidence.details = dict(zip(DETAILS, maps, strict=True))
+                if self.points is not None:
+                    logits = self.points(features.flatten(1).T[None])[0]
+                    evidence.set_points(logits.T.reshape(-1, *features.shape[1:]).cpu().numpy())
             return output, materials, evidence
 
     def animate(
@@ -225,14 +255,20 @@ class CoverAnimator:
         strength=1.0,
         layers=True,
         save_maps=False,
+        save_selection=False,
         frame_workers=1,
         studio=False,
         context=True,
         progress=None,
         frame_progress=None,
         web=False,
+        guide=None,
     ):
         """Stage callbacks and optional (submitted frames, total) callbacks run on the caller thread."""
+        if guide is not None:
+            if not self.student or strength != 1.0:
+                raise ValueError("Brush guidance requires Student mode and sets its own strength")
+            strength = guide.amount / 100
         count = round(seconds * fps)
         if count < 2 or fps < 1:
             raise ValueError("Choose a duration and frame rate giving at least two frames")
@@ -259,6 +295,11 @@ class CoverAnimator:
         text = (
             self.guard(working, small_print=studio) if self.guard else np.zeros(working.shape[:2], np.float32)
         )
+        if save_selection:
+            from .cinema.affinity import save_selection as store_selection
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            store_selection(dest.with_suffix(".edit.npz"), evidence, text)
         phases = {}
         if studio:
             from .studio.director import build_scene
@@ -301,7 +342,21 @@ class CoverAnimator:
 
                 if progress:
                     progress("compose")
-                loop = build_student(working, output, materials, text, strength, evidence)
+
+                def automatic():
+                    scene = build_student(working, output, materials, text, strength, evidence)
+                    if self.advisor is not None:
+                        scene = self.advisor(scene, working, output, materials, text, evidence)
+                    return scene
+
+                affinity = None
+                if guide is not None and guide.picks:
+                    from .cinema.affinity import FILE, load_weights
+
+                    affinity = load_weights(self.model_dir / FILE)
+                loop = automatic() if guide is None else guide.compose(
+                    working, output, materials, text, evidence, strength, automatic, affinity=affinity
+                )
             else:
                 if progress:
                     progress("compose")
@@ -337,6 +392,10 @@ class CoverAnimator:
                     maps["response"] = evidence.response
                 if self.student:
                     maps["choices"] = evidence.choices
+                    if evidence.points is not None:
+                        maps["points"] = evidence.points
+                    if evidence.intent:
+                        maps["intent"] = np.float32(list(evidence.intent.values()))
                     maps.update({"actor_" + k: v for k, v in evidence.actors.items()})
                     maps.update({"part_" + k: v for k, v in evidence.details.items()})
                 maps.update({"material_" + k: v for k, v in evidence.surfaces.items()})
@@ -420,6 +479,9 @@ def main():
     parser.add_argument(
         "--web", action="store_true", help="Encode a smaller streaming copy in place of the master"
     )
+    parser.add_argument(
+        "--progress", action="store_true", help="Emit JSON lines with stages and submitted frame counts"
+    )
     parser.add_argument("--save-maps", action="store_true", help="Save control maps next to each loop")
     parser.add_argument(
         "--studio",
@@ -448,7 +510,21 @@ def main():
         action="store_true",
         help="Quantize the Cinema language model to NF4 during loading",
     )
+    parser.add_argument("--guide", metavar="JSON", help="Student brush instructions for one image")
+    parser.add_argument("--save-selection", action="store_true", help="Save private Student edit grids")
     args = parser.parse_args()
+    guide = None
+    if args.guide is not None:
+        from .controls import Guide
+
+        if not args.student or args.strength != 1.0 or len(args.images) != 1:
+            parser.error("--guide takes one --student input and sets its own strength")
+        try:
+            guide = Guide.parse(args.guide)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.save_selection and not args.student:
+        parser.error("--save-selection requires --student")
     if args.low_memory and not args.cinema:
         parser.error("--low-memory requires --cinema")
     if (args.studio or args.cinema or args.student) and (args.motion_only or args.no_layers):
@@ -466,6 +542,14 @@ def main():
         student=args.student,
     )
     print(json.dumps({"load_s": perf_counter() - start}), flush=True)
+
+    def stage(name):
+        print(json.dumps({"stage": name}), flush=True)
+
+    def submitted(done, total):
+        if done == total or done % max(1, total // 24) == 0:
+            print(json.dumps({"submitted": done, "total": total}), flush=True)
+
     for path in args.images:
         report = animator.animate(
             path,
@@ -477,8 +561,12 @@ def main():
             studio=args.studio,
             context=not args.compact,
             strength=args.strength,
+            guide=guide,
             layers=not args.no_layers,
             save_maps=args.save_maps,
+            save_selection=args.save_selection,
             web=args.web,
+            progress=stage if args.progress else None,
+            frame_progress=submitted if args.progress else None,
         )
         print(json.dumps(report, ensure_ascii=False), flush=True)

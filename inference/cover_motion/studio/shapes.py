@@ -201,6 +201,23 @@ class OrbitScene(Scene):
         self.ry = min(0.62 * r, max(0.0, min(self.cy, h - self.cy) - r) * 0.4)
         dist = np.hypot(self.x - self.cx, self.y - self.cy)
         self.control = 1 - smooth(dist, 1.6 * r, 4.2 * r)
+        # A sun bracketed by buildings cannot travel across their facades.
+        # Keep its original rim and vary the surrounding light instead.
+        near = (dist < r + np.hypot(self.rx, self.ry) * max(1, strength)) & (dist > r)
+        self.obstructed = (
+            s.peak("building") > 0.38 and near.any() and np.mean(s.field("building")[near] > 0.20) > 0.025
+        )
+        if self.obstructed:
+            self.cutout = None
+            self.spill = np.exp(-np.square(np.maximum(0, dist - r) / (r * 1.8)))
+            # Even a coarse sky patch overlapping a dark building must
+            # respect the measured high-contrast edge of its silhouette.
+            transmission = smooth(self.image.max(2).astype(np.float32), 32, 142)
+            self.air = smooth(s.field("sky"), 0.08, 0.55) * transmission
+            self.tint = np.float32([1.0, 0.72, 0.36])
+            self.info = {"source_radius": round(r, 1), "occluded": True}
+            self.extra = {"sky_mask": self.air}
+            return
         self.emission = None
         ring = self.image.mean(2, dtype=np.float32)
         inner = ring[(dist > 1.3 * r) & (dist < 1.9 * r)]
@@ -225,6 +242,14 @@ class OrbitScene(Scene):
 
     def draw(self, p, angle):
         scale = self.strength
+        if self.obstructed:
+            pulse = 0.50 + 0.35 * cos(angle) + 0.15 * cos(2 * angle - 0.35)
+            rays = np.cos((self.y - self.cy) / (self.radius * 0.75) - 2 * angle)
+            exposure = self.spill * (0.08 + 0.92 * self.air)
+            light = scale * exposure * (0.44 * pulse + 0.07 * rays)
+            rgb = self.image.astype(np.float32)
+            rgb *= 1 - (0.18 * scale * (1 - pulse) * exposure)[..., None]
+            return rgb + (255 - rgb) * light[..., None] * self.tint
         dx = self.rx * sin(angle) * scale
         dy = -self.ry * cos(angle) * scale
         light = 0.5 + 0.5 * cos(angle)

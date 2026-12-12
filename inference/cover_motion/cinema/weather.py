@@ -87,30 +87,146 @@ def translate(field, p):
     )
 
 
+class VeilScene(Scene):
+    """Move a coloured band of light while its dark foreground stays still."""
+
+    def __init__(self, s, strength, band, parts):
+        super().__init__(s.image, strength, "sky-glow", s.guard)
+        u = self.unit
+        self.source = s.image.astype(np.float32)
+        # Keep the trajectory in the sky even at the silhouette of a tree.
+        foreground = find(parts, "tree person house building")
+        if foreground:
+            self.guard = np.maximum(self.guard, union(foreground))
+        edge = cv2.distanceTransform(np.uint8(self.guard < 0.2), cv2.DIST_L2, 5)
+        self.control = blur(band, max(1, 8 * u)) * smooth(edge, u, 24 * u)
+        self.control *= 1 - smooth(self.y / self.h, 0.75, 0.94)
+        self.control *= smooth(np.minimum(self.x, self.w - 1 - self.x), 0, 36 * u)
+        self.power = strength * self.control
+        self.travel = np.minimum(self.power * u, np.maximum(0, edge - 1) / 24)
+        self.phase = tau * (self.x / self.w * 1.26 - 0.46 * self.y / self.h)
+        self.curl = patch((self.w, self.h), noise((150, 150), 194, (4, 4), 4))
+        self.track = tau * (self.x / self.w * 8 - 0.53 * self.y / self.h) + self.curl * 0.64
+
+    def draw(self, p, a):
+        wave = self.phase - a + 0.55 * np.sin(self.phase * 1.6 + 2 * a)
+        fold = np.sin(wave) + 0.44 * np.cos(1.7 * self.phase - 2 * a + 0.42 * self.curl)
+        ray = 0.5 + 0.5 * np.cos(self.track - 2 * a + 1.4 * fold)
+        gain = self.travel
+        x = self.x - gain * (10.0 * fold + 2.5 * self.curl)
+        y = self.y - gain * (16 * np.cos(wave + 0.3) + 7.5 * (ray - 0.5))
+        sample = remap(self.source, x, y)
+        scale = self.power * (0.23 * fold + 0.31 * ray**3 - 0.05)
+        return sample * (1 + scale[..., None])
+
+
+def sky_glow(s, parts, strength):
+    if (
+        s.intent != "air"
+        or s.peak("sky") < 0.38
+        or s.score("stars", "space") < 0.42
+        or not find(parts, "cloud sky")
+    ):
+        return None
+    rgb = s.image.astype(np.float32)
+    if (rgb.max(2) < 44).mean() < 0.38:
+        return None
+    field = smooth(np.ptp(rgb, 2), 20, 100) * smooth(rgb.max(2), 24, 132)
+    if not 0.04 < field.mean() < 0.42:
+        return None
+    return VeilScene(s, strength, field, parts)
+
+
+def print_rules(image, u):
+    """Trace thin white rules even when the scene is allowed to move freely."""
+    light = image.min(axis=2)
+    strokes = np.zeros_like(light)
+    for src, mask in ((light, strokes), (light.T, strokes.T)):
+        bright = cv2.morphologyEx(src, cv2.MORPH_TOPHAT, np.ones((1, max(5, 2 * round(5 * u) + 1)), np.uint8))
+        ink = np.uint8((bright > 16) & (src >= 212))
+        # Suppress separate leaves, roots and speckles. An almost unbroken
+        # line is stronger evidence for a printed bar than a bright patch.
+        span = max(12, round(0.17 * len(src)))
+        gap = max(3, 2 * round(2 * u) + 1)
+        ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((gap, 1), np.uint8))
+        mask[:] |= cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((span, 1), np.uint8))
+    return strokes
+
+
+def structural_edges(gray, u):
+    """Separate continuous straight contours from dotted patterns in a print."""
+    lines = cv2.HoughLinesP(
+        cv2.Canny(gray, 48, 111),
+        1,
+        np.pi / 360,
+        threshold=max(14, round(44 * u)),
+        minLineLength=max(12, round(55 * u)),
+        maxLineGap=max(2, round(6 * u)),
+    )
+    strokes = np.zeros_like(gray)
+    width = max(2, round(4 * u))
+    if lines is not None:
+        for x, y, a, b in lines.reshape(-1, 4):
+            cv2.line(strokes, (x, y), (a, b), 1, width)
+    # A dense halftone can produce hundreds of long Hough lines by
+    # joining unrelated dots. Require continuous support in that case.
+    if strokes.mean() > 0.22:
+        strokes.fill(0)
+        segments = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD).detect(gray)[0]
+        if segments is not None:
+            for x, y, a, b in segments.reshape(-1, 4):
+                if (a - x) ** 2 + (b - y) ** 2 >= max(12, 59 * u) ** 2:
+                    cv2.line(
+                        strokes,
+                        (round(float(x)), round(float(y))),
+                        (round(float(a)), round(float(b))),
+                        1,
+                        width,
+                    )
+    # Even a noisy print can have a solid rule across it. Opposite
+    # gradients cancel in the median along a row or column.
+    for values, mask in ((gray, strokes), (gray.T, strokes.T)):
+        slope = np.diff(values.astype(np.float32), axis=0)
+        rows = np.flatnonzero(abs(np.median(slope, axis=1)) > 38)
+        pad = max(1, round(2 * u))
+        for row in rows:
+            mask[max(0, row - pad) : row + 2 + pad] = 1
+    return strokes
+
+
 class WeatherScene(Scene):
     """Large air masses travel past the horizon; anchored foliage bends in gusts."""
 
-    def __init__(self, s, strength, regions, kind, *, preserve_lines=False):
+    def __init__(self, s, strength, regions, kind, *, preserve_lines=False, confidence=None):
         super().__init__(s.image, strength, kind, print_strokes(s))
         u = self.unit
         fixed, free = envelopes(s, regions)
+        if confidence:
+            # General foliage masks often include the trunk. Let stiff
+            # foreground patches constrain both wind and distant clouds.
+            support = np.minimum(confidence["hard"], confidence["fixed"])
+            support *= 1 - smooth(confidence["sway"], 0.32, 0.78)
+            solid = smooth(patch((self.w, self.h), support), 0.25, 0.60)
+            fixed = np.maximum(fixed, solid)
+            self.guard = np.maximum(self.guard, solid)
+            free *= 1 - solid
+        # A thin overprint can sit directly on top of sky or foliage.
+        # Limit the sampling field as well as protecting the final pixels.
+        rules = print_rules(s.image, u)
+        if rules.any():
+            ink = cv2.dilate(rules, kernel(max(1, 2 * u)))
+            fixed = np.maximum(fixed, ink)
+            self.guard = np.maximum(self.guard, ink)
+            free *= smooth(cv2.distanceTransform(1 - ink, cv2.DIST_L2, 5), 1.5 * u, 26 * u)
         if preserve_lines:
-            gray = cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)
-            edges = cv2.Canny(gray, 48, 111)
-            lines = cv2.HoughLinesP(
-                edges,
-                1,
-                np.pi / 360,
-                threshold=max(14, round(44 * u)),
-                minLineLength=max(12, round(55 * u)),
-                maxLineGap=max(2, round(6 * u)),
-            )
-            if lines is not None:
-                strokes = np.zeros_like(gray)
-                for x, y, a, b in lines.reshape(-1, 4):
-                    cv2.line(strokes, (x, y), (a, b), 1, max(2, round(4 * u)))
-                fixed = np.maximum(fixed, strokes)
-                free *= smooth(cv2.distanceTransform(1 - strokes, cv2.DIST_L2, 5), u, 27 * u)
+            strokes = structural_edges(cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY), u)
+            fixed = np.maximum(fixed, strokes)
+            free *= smooth(cv2.distanceTransform(1 - strokes, cv2.DIST_L2, 5), u, 27 * u)
+        if s.intent == "foliage":
+            for item in find(regions, "circle disc globe"):
+                if 0.012 < item.mask.mean() < 0.28:
+                    fixed = np.maximum(fixed, item.mask)
+                    free *= smooth(cv2.distanceTransform(1 - item.mask, cv2.DIST_L2, 5), u, 16 * u)
         self.fixed = fixed
         if kind != "moving-mist":
             self.guard = np.maximum(self.guard, blur(fixed, max(1, 3 * u)))
@@ -120,6 +236,17 @@ class WeatherScene(Scene):
         shapes = [r for r in shapes if r.mask.mean() < 0.58 and not has(r, "trunk")]
         if shapes:
             canopy = np.maximum(canopy, blur(union(shapes).astype(np.float32), max(1, 4 * u)))
+        if confidence:
+            # Fine leaves and grass occupy small patches. The original motion
+            # response sets how much of the connected shape bends.
+            hinted = np.maximum.reduce([confidence[name] for name in ("tree", "leaf", "flower")])
+            level = patch((self.w, self.h), hinted)
+            sway = patch((self.w, self.h), confidence["sway"])
+            if kind == "canopy":
+                canopy = np.maximum(canopy, smooth(level, 0.36, 0.79))
+                canopy *= 0.40 + 0.60 * np.maximum(smooth(level, 0.22, 0.68), smooth(sway, 0.20, 0.60))
+            else:
+                canopy *= 0.21
         hard = signal(s, "mountain", 0.26, 0.61)
         clouds = find(regions, "cloud clouds mist haze fog smoke")
         air = sky * (0.34 + 0.66 * signal(s, "cloud", 0.08, 0.43))

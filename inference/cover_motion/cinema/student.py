@@ -80,9 +80,19 @@ def paint_parts(image):
     # and two or more long filaments before accepting the proposal.
     hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
     pigment = biggest((hsv[:, :, 1] > 32) & (hsv[:, :, 2] > 52))
-    if not 0.012 < pigment.mean() < 0.58:
-        return []
-    form = prepare_ink(image, pigment, thin=True)
+    form = prepare_ink(image, pigment, thin=True) if 0.012 < pigment.mean() < 0.58 else None
+    if not form and np.mean(hsv[:, :, 1] > 100) > 0.35:
+        # A low-chroma fill can be the liquid, not the paper. Keep white
+        # lettering and deep shadows out of this second seed.
+        sat, level = hsv[:, :, 1], hsv[:, :, 2]
+        pigment = biggest((sat < 48) & (level > 49) & (level < 228))
+        if 0.03 < pigment.mean() < 0.50:
+            # Preserve enclosed white glints that were excluded by the seed.
+            _, ids, stats, _ = cv2.connectedComponentsWithStats(1 - pigment)
+            holes = stats[:, 4] < 0.001 * pigment.size
+            holes[0] = False
+            pigment[holes[ids]] = 1
+            form = prepare_ink(image, pigment, thin=True)
     if not form:
         return []
     mask, root, _ = form
@@ -167,6 +177,48 @@ def wing_surface(whole, score, level):
     return biggest((seed > 0) | tips)
 
 
+def portrait_parts(mask, details, weight):
+    """Check for ears above an eye line before applying a local twitch."""
+    if mask.mean() < 0.09 or not {"eye", "ear"}.issubset(details):
+        return []
+    h, w = mask.shape
+    if min(signal(details["eye"]), signal(details["ear"])) < 7.5:
+        return []
+
+    def components(label, action, low, high):
+        field = details[label]
+        values = patch((w, h), field)
+        _, groups, stats, _ = cv2.connectedComponentsWithStats(np.uint8(values > 0.64 * signal(field)))
+        parts = []
+        for idx in 1 + np.argsort(-stats[1:, 4]):
+            _, _, b, d, area = stats[idx]
+            if not low * mask.size < area < high * mask.size or min(b, d) < 0.01 * min(w, h):
+                continue
+            piece = np.uint8(groups == idx)
+            if label == "ear" and np.count_nonzero(piece & mask) < 0.42 * area:
+                continue
+            parts.append(proposal(label, action, piece, weight))
+            if len(parts) == 2:
+                break
+        return parts
+
+    eyes = components("eye", "glint", 0.0007, 0.045)
+    if not eyes:
+        return []
+    centers = [np.mean(np.nonzero(p.mask), 1) for p in eyes]
+    if len(eyes) == 2 and abs(centers[0][0] - centers[1][0]) > 0.09 * h:
+        return []
+    line = float(np.mean(centers, axis=0)[0])
+    ears = []
+    for part in components("ear", "sway", 0.007, 0.19):
+        _, y, b, d = cv2.boundingRect(part.mask)
+        if d > b and y + 0.66 * d < line:
+            ears.append(part)
+    if ears:
+        return [proposal("animal", "protect", mask, weight), *eyes, *ears]
+    return []
+
+
 def appendage_parts(image, mask, details, weight):
     h, w = mask.shape
     wing = details["wing"]
@@ -178,7 +230,7 @@ def appendage_parts(image, mask, details, weight):
         if 0.09 < share < 0.66:
             return [proposal("bird", "float", whole, weight), proposal("wing", "flutter", piece, weight)]
     fish = details["fish"]
-    if signal(fish) > 8:
+    if signal(fish) > max(8, signal(details["bird"])):
         shape = component_at(mask, patch((w, h), fish))
         _, _, width, height = cv2.boundingRect(shape)
         if 0.012 < shape.mean() < 0.27 and width > 1.5 * height:
@@ -206,6 +258,39 @@ def neon_region(image, raw, score, weight):
     return proposal("neon light", "glow", shape, weight)
 
 
+def covered_disc(image):
+    """Check if a solid sleeve or tab extends from outside a ring into its centre."""
+    h, w = image.shape[:2]
+    for confidence, cx, cy, r, edges in circle_evidence(image):
+        if confidence < 1.0 or edges < 4 or r < 0.20 * min(h, w):
+            continue
+        y, x = np.ogrid[:h, :w]
+        d2 = (x - cx) ** 2 + (y - cy) ** 2
+        hue, sat, value = cv2.split(cv2.cvtColor(image, cv2.COLOR_RGB2HSV))
+        sample = (d2 > (1.02 * r) ** 2) & (d2 < (1.15 * r) ** 2) & (sat > 50) & (value > 80)
+        bins = np.bincount(hue[sample] // 10, minlength=18)
+        if bins.max() < 0.02 * r * r:
+            continue
+        color = int(bins.argmax()) * 10 + 5
+        diff = abs((hue.astype(np.int16) - color + 90) % 180 - 90)
+        surface = (diff <= 11) & (sat > 38) & (value > 60)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(np.uint8(surface))
+        for i in np.flatnonzero(stats[:, 4] > 0.05 * r * r):
+            if i == 0:
+                continue
+            _, _, a, b, area = stats[i]
+            if area < 0.72 * a * b or max(a, b) > 1.25 * r:
+                continue
+            selected = labels == i
+            extent = d2[selected]
+            if extent.min() < (0.7 * r) ** 2 and extent.max() > (1.02 * r) ** 2:
+                return [
+                    proposal("disc", "glow", np.uint8(d2 <= r * r), 1),
+                    proposal("sleeve tab", "protect", np.uint8(selected), 1),
+                ]
+    return []
+
+
 def proposal_regions(image, evidence, intent, text):
     actors = evidence.actors
     if not actors:
@@ -231,6 +316,8 @@ def proposal_regions(image, evidence, intent, text):
 
     if supports("drop"):
         candidates.extend(paint_parts(image))
+    if intent == "spin" and supports("circle"):
+        candidates.extend(covered_disc(image))
     flame = evidence.surfaces.get("flame")
     if flame is not None and flame.max() > 0.28 and supports("light", "fire", "glow"):
         light = actors["light"]
@@ -259,7 +346,34 @@ def proposal_regions(image, evidence, intent, text):
             or role == "light"
             and supports("light", "glow")
         )
-        if weight < (0.60 if matches else 0.65 if corroborated else 0.78):
+        # A second head can confirm a near-threshold response, but only on
+        # the same patches. Never promote a distant light or water label.
+        if role in ("light", "water") and role in evidence.surfaces and 0.55 < weight < 0.78:
+            surface = evidence.surfaces[role]
+            if surface.shape == p.shape:
+                agreement = float(surface[p > 0.53].mean())
+                if role == "water" and agreement > 0.30 and weight >= 0.72:
+                    # A smooth sky mistaken for a sea has no ripples to advect.
+                    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+                    texture = cv2.absdiff(gray, cv2.GaussianBlur(gray, (0, 0), max(1, min(w, h) / 320)))
+                    visible = texture[patch((w, h), p) > 0.53]
+                    corroborated = visible.size > 0 and np.mean(visible > 4) > 0.1
+                if (
+                    role == "light"
+                    and details
+                    and supports("glow")
+                    and signal(details["neon"]) > 6.0
+                    and agreement > 0.46
+                ):
+                    tube = neon_region(image, np.uint8(patch((w, h), p) > 0.40), details["neon"], weight)
+                    if tube is not None:
+                        candidates.append(tube)
+                        continue
+        # A weak disc hypothesis needs independent evidence of a large, printed rim.
+        faint_rim = (
+            role == "circle" and matches and weight >= 0.50 and supports("circle") and text.mean() > 0.12
+        )
+        if not faint_rim and weight < (0.60 if matches else 0.65 if corroborated else 0.78):
             continue
         mask = np.uint8(patch((w, h), p) > max(0.38, 0.59 * weight))
         if not 0.002 < mask.mean() < 0.90:
@@ -275,7 +389,7 @@ def proposal_regions(image, evidence, intent, text):
             elif role in ("cloth", "flower"):
                 continue
         if role == "animal" and details:
-            subparts = appendage_parts(image, mask, details, weight)
+            subparts = portrait_parts(mask, details, weight) or appendage_parts(image, mask, details, weight)
             if subparts:
                 candidates.extend(subparts)
                 continue
@@ -292,16 +406,28 @@ def proposal_regions(image, evidence, intent, text):
                     candidates.append(lamp)
                     continue
         if matches and role == "circle":
+            # The inner curve of a printed symbol may be stronger than the
+            # outer rim. Score all rims against the original patch support.
+            best = 0.0
+            selected = None
+            mass = int(mask.sum())
             for support, cx, cy, r, count in circle_evidence(image):
                 if support < 0.90 or count >= 4 or r < 0.10 * min(w, h):
                     continue
                 # Lettering and surface reflections fragment a disc mask.
                 # Use the measured outer rim when it agrees with the patches.
                 disk = cv2.circle(np.zeros_like(mask), (round(cx), round(cy)), round(r), 1, -1)
-                if (mask & disk).sum() > 0.48 * mask.sum():
-                    mask = disk
-                    label = "disc"
-                    break
+                overlap = int((mask & disk).sum()) / mass
+                if weight < 0.60 and (overlap < 0.85 or support < 1.0 or count < 2 or r < 0.22 * min(w, h)):
+                    continue
+                if overlap > 0.48 and support * overlap > best:
+                    selected = disk
+                    best = support * overlap
+            if selected is not None:
+                mask = selected
+                label = "disc"
+            elif weight < 0.60:
+                continue
         candidates.append(proposal(label, action, mask, weight))
     return sorted(candidates, key=lambda r: -r.quality)[:6]
 

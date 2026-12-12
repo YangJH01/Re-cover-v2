@@ -74,8 +74,16 @@ class SilhouetteScene(Scene):
 def silhouettes(s, regions, strength):
     people = find(regions, "person human man boy girl woman silhouette dancer people figure swimmer")
     shadows = find(regions, "shadow")
-    wet = s.peak("water") > 0.19 or s.score("submerged", "water", "rain") > 0.3
-    if wet and people and (s.peak("figure") > 0.29 or s.score("figure") > 0.49):
+    # Rain, a window or a distant shoreline does not suspend a person.
+    # Require evidence for immersion or an explicit airborne pose.
+    wet = bool(
+        find(people, "swimmer")
+        or s.score("submerged", "water") > 0.40
+        or (s.peak("water") > 0.56 and s.peak("sand") < 0.20 and s.peak("building") < 0.30)
+    )
+    airborne = s.intent == "life" and find(regions, "hair braid scarf") and not find(regions, "floor ground")
+    floating = wet or airborne or any(p.action == "float" for p in people)
+    if floating and people and (s.peak("figure") > 0.29 or s.score("figure") > 0.49):
         subjects = people + find(regions, "hair braid scarf skirt")
     elif shadows and any(r.mask.mean() > 0.77 for r in find(regions, "glass surface")):
         subjects = shadows + find(regions, "handle body hand leg foot")

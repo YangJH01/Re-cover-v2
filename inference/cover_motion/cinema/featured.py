@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 
 from ..planner import blur
+from ..studio.ambient import print_strokes
 from ..studio.core import kernel, patch, smooth
 from ..studio.ink import InkScene, prepare_ink
 from .matting import matte
@@ -74,7 +75,11 @@ def enrich(scene, s, regions, fill):
         subjects = find(regions, "diver swimmer person man woman body figure")
         for item in subjects:
             mask = item.mask
-            if 0.45 < mask.sum() / max(1, scene.matte.sum()) < 1.8 and mask[scene.matte > 0].mean() > 0.59:
+            # The coarse mask may omit an arm against dark water. A hard cut
+            # would keep that arm on the background. Retain the continuous
+            # pose field unless both silhouettes agree on the full extent.
+            overlap = np.count_nonzero(mask & scene.matte) / max(1, np.count_nonzero(mask | scene.matte))
+            if overlap >= 0.85:
                 scene.plate, scene.source = matte(scene.source, mask, fill)
                 scene.cutout = mask
                 scene.info["layer"] = "floater"
@@ -115,6 +120,9 @@ def dripping_paint(s, regions, strength, fill):
         scene.envelope *= 0.065 + 0.26 * smooth(scene.lag, 0, 0.57)
         if thin:
             scene.envelope *= smooth(scene.lag, 0, 0.19)
+            # A falling drop can pass behind the strokes of a title.
+            # An OCR rectangle would erase it even in the open gaps.
+            scene.guard = print_strokes(s)
             # A nearly white sheet can still have ruled lines. At a narrow
             # opening the same scanline is more informative than a flat color.
             y = scene.root
@@ -128,8 +136,12 @@ def dripping_paint(s, regions, strength, fill):
                 mix = np.linspace(0, 1, right - left, dtype=np.float32)[None, :, None]
                 paper = a[:, None, :] * (1 - mix) + b[:, None, :] * mix
                 alpha = scene.rgba[stripe][:, :, 3:]
-                scene.plate[stripe] = paper
-                scene.rgba[stripe][:, :, :3] = s.image[stripe] - (1 - alpha) * paper
+                # Side samples can intersect an unrelated word. Only bridge
+                # scanlines where the two sides agree and ink is present.
+                consistent = np.max(np.abs(a - b), axis=1) < 22
+                local = (alpha[..., 0] > 0) & consistent[:, None]
+                scene.plate[stripe][local] = paper[local]
+                scene.rgba[stripe][local, :3] = (s.image[stripe] - (1 - alpha) * paper)[local]
             # Stop a strand at the edge of a wall or table rather than bending
             # the horizontal line with the paint.
             for support in find(regions, "floor table ledge"):

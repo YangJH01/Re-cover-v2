@@ -134,6 +134,14 @@ class QuillScene(Scene):
         self.control *= 1 - self.guard
         self.control *= 1 - smooth(self.y, y0 + 1.08 * h, y0 + 1.48 * h)
         self.grip = np.exp(-((self.dx / w) ** 2 + (self.dy / h) ** 2) * 8)
+        if self.guard.any():
+            # Backward sampling outside a caption can still pick up a second
+            # copy of its ink. Keep the entire stroke within its free distance.
+            free = cv2.distanceTransform(np.uint8(self.guard < 0.1), cv2.DIST_L2, 5)
+            reach = strength * (0.052 * np.hypot(self.dx, self.dy) + 3.25 * u)
+            limit = smooth((free - 1) / np.maximum(1.0, 1.65 * reach))
+            self.control *= limit
+            self.grip *= limit
         self.phase = length * tau * 0.82 + self.dy / h
         self.edge = smooth(f.mean(2), 118, 179) * self.control
         self.info = {"pivot": [round(cx), round(cy)]}
@@ -150,6 +158,28 @@ class QuillScene(Scene):
         return rgb
 
 
+def printed_dots(stats, keep, shape):
+    """Exclude evenly spaced, same-size marks in a corner of the sleeve."""
+    height, width = shape
+    x, y, w, h, _ = stats.T
+    edge = (x + w < 0.30 * width) | (x > 0.70 * width)
+    fixed = np.zeros_like(keep)
+    for rim in (y + h < 0.18 * height, y > 0.82 * height):
+        candidates = np.flatnonzero(keep & edge & rim)
+        order = candidates[np.argsort(x[candidates])]
+        for i in range(len(order) - 2):
+            ids = order[i : i + 3]
+            dx = np.diff(x[ids])
+            scale = np.median(w[ids])
+            if not (0.85 * scale < min(dx) and max(dx) < 2.1 * scale):
+                continue
+            if max(np.ptp(f[ids]) for f in (y, w, h)) <= max(1, 0.16 * scale) and np.ptp(dx) <= max(
+                1, 0.12 * scale
+            ):
+                fixed[ids] = True
+    return fixed
+
+
 def speckle_mask(s):
     gray = cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)
     top = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel(max(2, s.unit * 13)))
@@ -163,6 +193,7 @@ def speckle_mask(s):
     close = cv2.dilate(row[:, None], np.ones((max(1, round(s.unit * 29)), 1), np.uint8))
     keep &= close[np.maximum(y, 0), 0] == 0
     keep[0] = False
+    keep &= ~printed_dots(stats, keep, gray.shape)
     return keep[labels].astype(np.uint8)
 
 

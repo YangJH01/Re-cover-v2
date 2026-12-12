@@ -18,6 +18,7 @@ class Strand:
     radii: np.ndarray
     pigment: np.ndarray
     release: float | None = None
+    texture: np.ndarray | None = None
 
 
 def recover_strokes(image, first, *, preserve_gaps=False):
@@ -50,7 +51,7 @@ def recover_strokes(image, first, *, preserve_gaps=False):
     return mask
 
 
-def strands(image, mask):
+def strands(image, mask, *, short=False):
     """Estimate a common attachment line from the thick body, then trace thin components."""
     size = min(mask.shape)
     body = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel(max(2, size * 0.025)))
@@ -62,7 +63,7 @@ def strands(image, mask):
     parts = []
     for index in range(1, count):
         x, y, w, h, area = map(int, stats[index])
-        if y != 0 or h < size * 0.052 or w > width * 0.12 or h < 3 * w or area / h < 2:
+        if y != 0 or h < size * 0.052 or w > width * 0.12 or h < (1.85 if short else 3) * w or area / h < 2:
             continue
         a = labels[:h, x : x + w] == index
         count_by_row = a.sum(axis=1)
@@ -81,7 +82,18 @@ def strands(image, mask):
             max(0.8, size * 0.004),
         ).ravel()
         path = cv2.GaussianBlur(cx.astype(np.float32)[:, None], (1, 0), max(1, size * 0.008)).ravel()
-        parts.append(Strand(center, h, r, path, profile, pigment))
+        stroke = Strand(center, h, r, path, profile, pigment)
+        if short and r >= 3:
+            # Trace highlights already painted into the strand. Store each
+            # row in normalised cross-section coordinates so its original
+            # pigment follows stretching and contraction of the liquid.
+            pixels = image[root : root + h, x : x + w].copy()
+            pixels[~a] = np.uint8(pigment)
+            axis = np.linspace(-1, 1, 33, dtype=np.float32)
+            sample_x = (cx - x)[:, None] + 0.5 * (count_by_row[:, None] - 1) * axis
+            sample_y = np.broadcast_to(np.arange(h, dtype=np.float32)[:, None], sample_x.shape)
+            stroke.texture = remap(pixels, sample_x, sample_y)
+        parts.append(stroke)
     parts.sort(key=lambda a: a.x)
     return root, parts
 
@@ -90,10 +102,18 @@ def prepare_ink(image, first, *, thin=False):
     if first is None:
         return None
     mask = recover_strokes(image, first, preserve_gaps=thin)
-    if mask is None:
-        return None
-    root, parts = strands(image, mask)
-    if len(parts) < (2 if thin else 3):
+    plain = mask is None
+    if plain:
+        # A grey stroke on saturated paper has no hue to extend. Its own
+        # contour needs three attached tips to avoid cutting a letter.
+        if not thin or not 0.03 < first.mean() < 0.50:
+            return None
+        values = image[first > 0]
+        if np.mean(np.ptp(values, axis=1) < 38) < 0.90:
+            return None
+        mask = first
+    root, parts = strands(image, mask, short=plain)
+    if len(parts) < (2 if thin and not plain else 3):
         return None
     active = [
         s
@@ -217,8 +237,14 @@ class InkScene(Scene):
         shrink = 1.0
         if s.release is not None and elapsed < 0.22 and amp >= 0.15:
             age = elapsed * 6.0
-            shrink = 1 - 0.53 * smooth(age, 0.01, 0.45)
-            bottom = peak + unit * (52 * age + 345 * age**2)
+            # As the neck breaks, estimate a free drop from the volume of
+            # the end of a cylindrical strand. A thick short tip rounds out,
+            # a long thin one contracts. Do not squash all tips by half.
+            fallen = (1 - split) * peak
+            drop_radius = (0.68 * s.radius**2 * fallen) ** (1 / 3)
+            tension = smooth(age, 0.015, 0.24)
+            shrink = 1 + tension * (2.17 * drop_radius / fallen - 1)
+            bottom = peak + unit * (52 * age + 345 * age**2) + 0.5 * fallen * (shrink - 1)
             free = 1 + (y - bottom) / (peak * shrink)
             dangling = (v > 1) & (free >= split) & (free < 1.01)
             coord = np.where(dangling, free, coord)
@@ -245,21 +271,25 @@ class InkScene(Scene):
             * weight
         )
         width *= 1 - narrow * 0.997 * np.exp(-(((coord - split) / 0.083) ** 2))
-        if dangling.any():
-            q = (coord[dangling] - split) / (1 - split)
-            roundness = smooth(1 - shrink, 0.02, 0.48)
-            dome = np.sqrt(np.clip(1 - (1 - q * 1.62) ** 2, 0, 1))
-            width[dangling] += roundness * (1.80 * s.radius * dome - width[dangling])
         # Round the liquid cap and let the two free surfaces go to zero at separation.
         dist = np.where(dangling, (1 - coord) * peak * shrink, (1 - v) * length)
         cap = np.clip(dist / np.maximum(s.radius * 1.36, 1.0), 0, 1)
         width *= np.sqrt(cap * (2 - cap))
+        if dangling.any():
+            q = (coord[dangling] - split) / (1 - split)
+            dome = np.sqrt(np.clip(4 * q * (1 - q), 0, 1))
+            width[dangling] += tension * (drop_radius * dome - width[dangling])
         radial = np.abs(sx - center)
         alpha = smooth(width - radial, -0.53, 0.53) * smooth(dist, -0.5, 0.6)
         alpha *= smooth(width, 0.0, 0.50)
         shade = 1 - 0.68 * smooth(radial - width, -1.14 * unit, -0.1 * unit)
         shine = 0.11 * np.exp(-(((sx - center + 0.38 * width) / np.maximum(0.14 * width, 0.42)) ** 2)) * tip
-        rgb = (s.pigment[None, None, :] * (shade + shine)[..., None]) * alpha[..., None]
+        if s.texture is not None:
+            u = 0.5 + 0.5 * ((sx - center) / np.maximum(0.5, width)).clip(-1, 1)
+            tone = remap(s.texture, u * (s.texture.shape[1] - 1), row)
+            rgb = tone * (alpha * (0.88 + 0.12 * shade))[..., None]
+        else:
+            rgb = (s.pigment[None, None, :] * (shade + shine)[..., None]) * alpha[..., None]
         return np.dstack((rgb, alpha)), smooth(y, 0, min(18 * unit, height * 0.28))
 
     def draw(self, p, angle):

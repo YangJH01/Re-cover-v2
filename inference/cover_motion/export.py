@@ -11,9 +11,9 @@ import torch
 from torch.nn import functional as F
 
 from .activity import load_activity
-from .cinema.actor import load_actors, load_details
+from .cinema.actor import PointHead, load_actors, load_details
 from .cinema.choice import load_choice
-from .cinema.roles import DETAILS, ROLES
+from .cinema.roles import DETAILS, POINTS, ROLES
 from .cinema.vision import CHOICES
 from .depth import load_depth
 from .encoder import PatchEncoder
@@ -67,10 +67,15 @@ class Graph(torch.nn.Module):
         if self.details is not None and self.actors is None:
             raise ValueError("Part detectors require actor predictions")
 
+        path = source / "points-v1.npy"
+        self.points = PointHead(path) if path.is_file() else None
+        if self.points is not None and self.details is None:
+            raise ValueError("Point instructions require a complete Student model")
+
     def forward(self, pixels):
         multi = any(
             net is not None and net.channels == 768
-            for net in (self.head, self.activity, self.surface, self.choice)
+            for net in (self.head, self.activity, self.surface, self.choice, self.points)
         )
         output = self.encoder(pixels, output_hidden_states=multi or self.depth is not None)
         height, width = pixels.shape[-2:]
@@ -107,6 +112,9 @@ class Graph(torch.nn.Module):
         if self.details is not None:
             maps = self.details(features)
             result.append(maps.transpose(1, 2).reshape(1, len(DETAILS), h, w))
+        if self.points is not None:
+            maps = self.points(features)
+            result.append(maps.transpose(1, 2).reshape(1, len(POINTS), h, w))
         return tuple(result) if len(result) > 1 else result[0]
 
 
@@ -129,6 +137,8 @@ def write_model(source, dest, bits):
         outputs.append("actors")
     if graph.details is not None:
         outputs.append("details")
+    if graph.points is not None:
+        outputs.append("points")
     axes = {"pixels": {2: "height", 3: "width"}}
     axes.update({name: {2: "rows", 3: "cols"} for name in outputs if name not in ("concepts", "choices")})
     if graph.depth is not None:
@@ -181,6 +191,10 @@ def write_model(source, dest, bits):
             "details": ",".join(DETAILS) if graph.details is not None else "",
         },
     )
+    if graph.points is not None:
+        point_spec = model.metadata_props.add()
+        point_spec.key = "points"
+        point_spec.value = ",".join(POINTS)
     onnx.checker.check_model(model)
     onnx.save(model, path)
     LitePredictor(path)
@@ -189,6 +203,7 @@ def write_model(source, dest, bits):
         "Apache-2.0.txt",
         "OpenCV-PP-OCR-LICENSE.txt",
         "scene.onnx",
+        "intent-v1.npy",
     ):
         if (source / name).is_file():
             shutil.copyfile(source / name, dest / name)
