@@ -63,10 +63,15 @@ class CoverAnimator:
             self.material = load_material(model / "material.safetensors", self.device)
         self.activity = None
         self.surface = None
+        self.depth = None
         if (model / "activity.safetensors").is_file() and not motion_only:
             self.activity = load_activity(model / "activity.safetensors", self.device)
         if (model / "surface.safetensors").is_file() and self.material is not None:
             self.surface = load_surface(model / "surface.safetensors", self.device)
+        if (model / "depth.safetensors").is_file() and self.material is not None:
+            from .depth import load_depth
+
+            self.depth = load_depth(model / "depth.safetensors", self.device)
         weights = encoder or (model / "encoder" if (model / "encoder").is_dir() else None)
         self.encoder = PatchEncoder(weights, self.device)
 
@@ -103,7 +108,14 @@ class CoverAnimator:
                         m is not None and n == budget and m.channels == 768
                         for m, n in ((self.head, self.budget), (activity, 576), (surface, detail))
                     )
-                    grids[budget] = self.encoder(image, grid_size(image.size, budget), intermediate=middle)
+                    grid = grid_size(image.size, budget)
+                    if studio and self.depth is not None and detail == budget:
+                        grids[budget], depth = self.encoder(
+                            image, grid, intermediate=middle, depth=self.depth
+                        )
+                        evidence.set_depth(depth.cpu().numpy())
+                    else:
+                        grids[budget] = self.encoder(image, grid, intermediate=middle)
                 return grids[budget]
 
             output = self.head(get(self.budget)[None, : self.head.channels])[0].cpu().numpy()
@@ -155,7 +167,9 @@ class CoverAnimator:
             raise ValueError("Studio requires materials and layers")
         output, materials, evidence = self.analyze(image, studio=studio, context=context)
         predicted = perf_counter()
-        text = self.guard(working) if self.guard else np.zeros(working.shape[:2], np.float32)
+        text = (
+            self.guard(working, small_print=studio) if self.guard else np.zeros(working.shape[:2], np.float32)
+        )
         if studio:
             from .studio.director import build_scene
 

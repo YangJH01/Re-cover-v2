@@ -81,7 +81,7 @@ def _bubbles(seed, origin_x, origin_y, unit, amp):
 
 
 class BuoyancyScene(Scene):
-    def __init__(self, image, strength, m, guard):
+    def __init__(self, image, strength, m, guard, near=None):
         super().__init__(image, strength, "buoyancy", guard)
         h, w = self.h, self.w
         u = self.unit
@@ -89,6 +89,15 @@ class BuoyancyScene(Scene):
         face = patch((w, h), m["face"])
         hair = patch((w, h), m["hair"])
         mask = biggest(figure > max(0.25, 0.58 * peak(figure)))
+        # Retain an arm against dark water when it sits on the same depth plane.
+        refined = False
+        if (
+            near is not None
+            and 0.55 * mask.sum() < near.sum() < 1.35 * mask.sum()
+            and (near & mask).sum() > 0.75 * near.sum()
+        ):
+            mask = near
+            refined = True
         self.matte = mask
         y, x = np.nonzero(mask)
         self.cx, self.cy = float(np.mean(x)), float(np.mean(y))
@@ -144,6 +153,7 @@ class BuoyancyScene(Scene):
             "pivot": [round(self.cx, 1), round(self.cy, 1)],
             "extremities": len(joints),
             "particles": len(self.particles),
+            "depth_support": refined,
         }
         # Calculate the smooth wave field on a half-resolution grid.
         hh, ww = h // 2, w // 2

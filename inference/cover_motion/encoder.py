@@ -29,16 +29,20 @@ class PatchEncoder:
         self.std = torch.tensor(STD, device=self.device)[:, None, None]
 
     @torch.inference_mode()
-    def __call__(self, image: Image.Image, grid, *, intermediate=False):
+    def __call__(self, image: Image.Image, grid, *, intermediate=False, depth=None):
         """Return normalized CHW features, final layer first. Skip the CLS token."""
         w, h = grid
         resized = resize_grid(image, grid)
         pixels = torch.from_numpy(np.array(resized)).to(self.device).permute(2, 0, 1) / 255
         output = self.model(
-            pixel_values=((pixels - self.mean) / self.std)[None], output_hidden_states=intermediate
+            pixel_values=((pixels - self.mean) / self.std)[None],
+            output_hidden_states=intermediate or depth is not None,
         )
         layers = [output.last_hidden_state]
         if intermediate:
             layers.append(output.hidden_states[8])
         tokens = torch.cat([F.normalize(a[0, 1:], dim=-1) for a in layers], dim=-1)
-        return tokens.T.reshape(-1, h, w).contiguous()
+        patches = tokens.T.reshape(-1, h, w).contiguous()
+        if depth is not None:
+            return patches, depth(output.hidden_states, h, w)[0, 0]
+        return patches

@@ -11,9 +11,10 @@ import torch
 from torch.nn import functional as F
 
 from .activity import load_activity
+from .depth import load_depth
 from .encoder import PatchEncoder
 from .head import load_head
-from .inputs import CONCEPTS, MATERIALS, PATCH, REVISION, SURFACES
+from .inputs import CONCEPTS, DEPTH_FORMAT, MATERIALS, PATCH, REVISION, SURFACES
 from .lite import FORMAT, LitePredictor
 from .material import load_material
 from .surface import load_surface
@@ -33,6 +34,8 @@ class Graph(torch.nn.Module):
         self.activity = load_activity(path, "cpu") if path.is_file() else None
         path = source / "surface.safetensors"
         self.surface = load_surface(path, "cpu") if path.is_file() else None
+        path = source / "depth.safetensors"
+        self.depth = load_depth(path, "cpu") if path.is_file() else None
         if self.surface is not None and self.material is None:
             raise ValueError("Studio requires the base material head")
 
@@ -40,7 +43,7 @@ class Graph(torch.nn.Module):
         multi = any(
             net is not None and net.channels == 768 for net in (self.head, self.activity, self.surface)
         )
-        output = self.encoder(pixels, output_hidden_states=multi)
+        output = self.encoder(pixels, output_hidden_states=multi or self.depth is not None)
         height, width = pixels.shape[-2:]
         h, w = height // PATCH, width // PATCH
         last = F.normalize(output.last_hidden_state[:, 1:], dim=2)
@@ -60,6 +63,8 @@ class Graph(torch.nn.Module):
             result.extend(
                 [regions.sigmoid().transpose(1, 2).reshape(1, len(SURFACES), h, w), context * 3 - 12]
             )
+        if self.depth is not None:
+            result.append(self.depth(output.hidden_states, h, w))
         return tuple(result) if len(result) > 1 else result[0]
 
 
@@ -72,8 +77,12 @@ def write_model(source, dest, bits):
         outputs.append("activity")
     if graph.surface is not None:
         outputs.extend(["surfaces", "concepts"])
+    if graph.depth is not None:
+        outputs.append("depth")
     axes = {"pixels": {2: "height", 3: "width"}}
     axes.update({name: {2: "rows", 3: "cols"} for name in outputs if name != "concepts"})
+    if graph.depth is not None:
+        axes["depth"] = {2: "depth_rows", 3: "depth_cols"}
     path = dest / "motion.onnx"
     torch.onnx.export(
         graph,
@@ -115,6 +124,7 @@ def write_model(source, dest, bits):
             "surfaces": ",".join(SURFACES) if graph.surface is not None else "",
             "concepts": ",".join(CONCEPTS) if graph.surface is not None else "",
             "activity": "flow,color,cos2,sin2" if graph.activity is not None else "",
+            "depth": DEPTH_FORMAT if graph.depth is not None else "",
         },
     )
     onnx.checker.check_model(model)

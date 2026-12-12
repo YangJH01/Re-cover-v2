@@ -5,6 +5,7 @@ import numpy as np
 from .evidence import Evidence
 from .inputs import (
     CONCEPTS,
+    DEPTH_FORMAT,
     MATERIALS,
     MEAN,
     REVISION,
@@ -44,11 +45,13 @@ class LitePredictor:
             meta.get("surfaces", "") not in ("", ",".join(SURFACES))
             or meta.get("concepts", "") not in ("", ",".join(CONCEPTS))
             or meta.get("activity", "") not in ("", "flow,color,cos2,sin2")
+            or meta.get("depth", "") not in ("", DEPTH_FORMAT)
             or bool(meta.get("surfaces")) != bool(meta.get("concepts"))
         ):
             raise ValueError("Unexpected studio channels")
         self.with_surfaces = bool(meta.get("surfaces")) and self.with_materials
         self.with_activity = bool(meta.get("activity")) and not motion_only
+        self.with_depth = bool(meta.get("depth")) and self.with_materials
         self.run_options = ort.RunOptions()
         self.run_options.only_execute_path_to_fetches = True
 
@@ -65,11 +68,15 @@ class LitePredictor:
             queries.setdefault(576, []).append("activity")
         if studio and self.with_surfaces:
             queries[detail].extend(["surfaces", "concepts"])
+        if studio and self.with_depth:
+            queries[detail].append("depth")
         result = {}
         for budget, names in queries.items():
             values = self.session.run(names, inputs(image, budget), self.run_options)
             result.update((k, v[0]) for k, v in zip(names, values, strict=True))
         evidence = Evidence(activity=result.get("activity"))
+        if "depth" in result:
+            evidence.set_depth(result["depth"][0])
         if "surfaces" in result:
             evidence.surfaces = dict(zip(SURFACES, result["surfaces"], strict=True))
             evidence.set_context(result["concepts"], "student")

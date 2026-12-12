@@ -34,6 +34,30 @@ def blank(height, width):
 
 
 class StudioLearningTests(unittest.TestCase):
+    def test_relative_depth_is_robust_to_scale_and_constant_images(self):
+        evidence = Evidence()
+        plane = np.arange(300, dtype=np.float32).reshape(15, 20)
+        evidence.set_depth(plane)
+        map_a = evidence.depth
+        evidence.set_depth(3 * plane + 9)
+        np.testing.assert_allclose(evidence.depth, map_a, atol=1e-6)
+        evidence.set_depth(np.full((8, 11), 5, np.float32))
+        self.assertFalse(evidence.depth.any())
+        for broken in (np.full((2, 2), np.nan), np.zeros((1, 2, 3)), np.empty((0, 2))):
+            with self.assertRaises(ValueError):
+                evidence.set_depth(broken)
+
+    def test_shared_depth_decoder_supports_rectangular_token_grids(self):
+        from inference.cover_motion.depth import SharedDepth
+
+        model = SharedDepth().eval()
+        with torch.no_grad():
+            for h, w in [(5, 8), (9, 7)]:
+                states = [torch.zeros((1, 1 + h * w, 384))] * 13
+                depth = model(states, h, w)
+                self.assertEqual(depth.shape, (1, 1, 8 * h, 8 * w))
+                self.assertTrue(torch.isfinite(depth).all())
+
     def test_temporal_labels_keep_the_axis_when_a_texture_reverses(self):
         texture = np.random.default_rng(3406).integers(0, 255, (112, 128, 3), dtype=np.uint8)
         for dim, expected in [(1, 1), (0, -1)]:
@@ -108,6 +132,78 @@ class StudioLearningTests(unittest.TestCase):
 
 
 class StudioRenderTests(unittest.TestCase):
+    def test_text_box_protects_the_stroke_but_not_its_negative_space(self):
+        rgb = np.full((120, 210, 3), (127, 36, 42), np.uint8)
+        p, t, m = blank(120, 210)
+        t[22:37, 41:143] = 1
+        rgb[23:36, 48:50] = 251
+        e = Evidence(concepts={"light": -3.0}, source="vision")
+        scene = build_scene(rgb, p, m, t, evidence=e)
+        self.assertEqual(scene.name, "light-sweep")
+        a, b = scene.frame(0.17), scene.frame(0.78)
+        np.testing.assert_array_equal(a[24:35, 48:50], rgb[24:35, 48:50])
+        self.assertGreater(float(cv2.absdiff(a, b)[24:35, 80:131].mean()), 0.25)
+
+    def test_falling_snow_cannot_drag_the_ground(self):
+        rgb = np.full((160, 224, 3), 211, np.uint8)
+        rgb[132:] = 36
+        p, t, m = blank(*rgb.shape[:2])
+        m["sky"][:12, :] = 0.8
+        m["foliage"][:10, :12] = 0.6
+        depth = np.zeros((160, 224), np.float32)
+        depth[111:, :] = 1.0
+        e = Evidence(concepts={"snow": -5.1}, depth=depth, source="vision")
+        scene = build_scene(rgb, p, m, t, evidence=e)
+        self.assertEqual(scene.name, "snowfall")
+        self.assertFalse(scene.extra["branches"][135:].any())
+        np.testing.assert_array_equal(scene.frame(0.125), scene.frame(1.125))
+        frames = np.stack([scene.frame(q / 5) for q in range(5)])
+        self.assertGreater(float(np.ptp(frames[:, :90], axis=0).max()), 5)
+        self.assertLess(int(frames[:, 138:].max()), 93)
+
+    def test_depth_separates_a_floating_shape_and_a_smooth_floor(self):
+        rgb = np.full((192, 224, 3), (147, 207, 228), np.uint8)
+        cv2.circle(rgb, (114, 92), 34, (138, 43, 25), -1)
+        p, t, m = blank(192, 224)
+        m["sky"][:] = 0.81
+        depth = (rgb[:, :, 2] < 120).astype(np.float32)
+        e = Evidence(concepts={"sky": -4.0}, depth=depth, source="vision")
+        scene = build_scene(rgb, p, m, t, evidence=e)
+        self.assertEqual(scene.name, "suspended")
+        self.assertGreater(float(np.ptp(np.stack([scene.frame(v) for v in (0, 0.5)]), axis=0).max()), 80)
+        e.depth = np.broadcast_to(np.linspace(0, 1, 192, dtype=np.float32)[:, None], depth.shape)
+        self.assertNotEqual(build_scene(rgb, p, m, t, evidence=e).name, "suspended")
+
+    def test_foreground_ink_and_waveform_remain_attached(self):
+        h, w = 160, 300
+        rgb = np.full((h, w, 3), 12, np.uint8)
+        x = np.arange(w)
+        path = np.column_stack((x, 80 + 24 * np.sin(x * 0.25))).astype(np.int32)
+        cv2.polylines(rgb, [path], False, (251, 252, 252), 2, cv2.LINE_AA)
+        p, t, m = blank(h, w)
+        t[49:111, :] = 1
+        e = Evidence(concepts={"music": -4.0}, source="vision")
+        s = build_scene(rgb, p, m, t, evidence=e)
+        self.assertEqual(s.name, "signal-line")
+        a, b = s.frame(0.12), s.frame(0.73)
+        self.assertGreater(float(cv2.absdiff(a, b).mean()), 2)
+        self.assertGreater(float((a.max((0, 2)) > 135).mean()), 0.98)
+
+    def test_ink_pulse_keeps_a_blank_page_and_colored_margin_still(self):
+        rgb = np.full((180, 200, 3), 246, np.uint8)
+        rgb[:, 12:16] = (41, 92, 175)
+        for y in range(20, 162, 12):
+            rgb[y : y + 3, 38:175] = 52
+        p, t, m = blank(180, 200)
+        t[11:169, 26:181] = 1
+        scene = build_scene(rgb, p, m, t, evidence=Evidence(concepts={"type": -4.0}))
+        self.assertEqual(scene.name, "ink-sweep")
+        a = scene.frame(0.14)
+        b = scene.frame(0.76)
+        np.testing.assert_array_equal(a[:, :34], rgb[:, :34])
+        np.testing.assert_array_equal(b[:, :34], rgb[:, :34])
+        self.assertGreater(cv2.absdiff(a, b).max(), 20)
+
     def test_flag_without_drips_moves_away_from_either_pole(self):
         for side in ["left", "right"]:
             rgb = np.full((252, 336, 3), [103, 167, 222], np.uint8)

@@ -1,4 +1,4 @@
-"""Optional signals used when composing a scene. V1 exports omit all three."""
+"""Optional signals used when composing a scene. V1 exports omit these."""
 
 from dataclasses import dataclass, field
 
@@ -14,6 +14,14 @@ class Evidence:
     surfaces: dict[str, np.ndarray] = field(default_factory=dict)
     concepts: dict[str, float] = field(default_factory=dict)
     source: str = "base"
+    depth: np.ndarray | None = None
+
+    def set_depth(self, raw):
+        """Relative inverse depth, with image-dependent extremes trimmed. Nearer is brighter."""
+        if raw.ndim != 2 or not raw.size or not np.isfinite(raw).all():
+            raise ValueError("Invalid relative depth")
+        lo, hi = np.percentile(raw, [1.5, 98.5]).tolist()
+        self.depth = np.clip((raw.astype(np.float32) - lo) / max(0.001, hi - lo), 0, 1)
 
     def set_context(self, scores, source):
         if scores.shape != (len(CONCEPTS),) or not np.isfinite(scores).all():

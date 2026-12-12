@@ -49,7 +49,7 @@ def extent(mask):
 class HairScene(Scene):
     """One continuous backward map. Never composite a moving lock over its old silhouette."""
 
-    def __init__(self, image, strength, m, detected):
+    def __init__(self, image, strength, m, detected, proximity=None):
         h, w = image.shape[:2]
         unit = min(h, w) / 640
 
@@ -124,6 +124,39 @@ class HairScene(Scene):
         self.bloom = blur(bright, max(1.5, 10 * unit)) * (1 - self.pose[..., None])
         self.blink = blur(bright, max(0.75, unit * 2)) * (1 - self.pose[..., None])
         self.unit = unit
+        self.backlight = None
+        self.separate_lights(proximity)
+
+    def separate_lights(self, depth):
+        """Pin distant lamps and move the foreground residual over their reconstructed light."""
+        if depth is None:
+            return
+        u = self.unit
+        lamp = (self.source.min(2) > 214) & (depth < 0.23) & (self.guard < 0.01)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(lamp.astype(np.uint8))
+        _, _, w, h, area = stats.T
+        anchors = (
+            (area > max(3, 10 * u * u)) & (w < 0.11 * self.w) & (h < 0.11 * self.h) & (area > 0.27 * w * h)
+        )
+        anchors[0] = False
+        lights = anchors[labels]
+        distance = cv2.distanceTransform((~lights).astype(np.uint8), cv2.DIST_L2, 5)
+        if not np.any((distance < 30 * u) & (self.strands > 0.16)):
+            return
+        # The bright patch is behind the subject. Ignore literal white ink on the hair.
+        peaks = depth[self.matte > 0]
+        if not len(peaks) or np.percentile(peaks, 75) < 0.46:
+            return
+        cover = smooth(depth, 0.04, 0.29)
+        reach = 1 - smooth(distance, 12 * u, 52 * u)
+        band = (depth > 0.105) & (distance < 48 * u)
+        reference = cv2.inpaint(self.source, band.astype(np.uint8), max(2, round(5.5 * u)), cv2.INPAINT_NS)
+        plane = blur(reference.astype(np.float32), max(0.70, 1.53 * u))
+        self.backlight = plane * reach[..., None]
+        visible = 1 - cover
+        self.source = np.dstack((self.source - self.backlight * visible[..., None], visible))
+        self.extra["fixed_lamps"] = reach * visible
+        self.info["lamps"] = int(anchors.sum())
 
     def draw(self, p, angle):
         a = angle
@@ -147,6 +180,8 @@ class HairScene(Scene):
         # Taper the warp across text. The original colored ink is restored once, after resampling.
         scale = movement * self.clearance
         rgb = advect(self.source, self.x, self.y, dx * scale, dy * scale, self.strength).astype(np.float32)
+        if self.backlight is not None:
+            rgb = rgb[:, :, :3] + self.backlight * rgb[:, :, 3:]
         sheen = 0.057 * self.strands * np.sin(q + self.layers) + 0.055 * self.skirt * np.sin(
             self.fold - 2 * a
         )

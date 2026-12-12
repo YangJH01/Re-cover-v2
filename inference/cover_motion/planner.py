@@ -53,9 +53,16 @@ class TextGuard:
         model.setUnclipRatio(1.5)
         self.model = model
 
-    def __call__(self, image):
+    def __call__(self, image, *, small_print=False):
         mask = np.zeros(image.shape[:2], np.uint8)
-        boxes, _ = self.model.detect(cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+        bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        boxes, _ = self.model.detect(bgr)
+        if small_print and not len(boxes):
+            self.model.setInputSize(640, 640)
+            try:
+                boxes, _ = self.model.detect(bgr)
+            finally:
+                self.model.setInputSize(480, 480)
         for box in boxes:
             cv2.fillPoly(mask, [box], 1)
         return mask.astype(np.float32)

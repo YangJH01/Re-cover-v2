@@ -13,7 +13,12 @@ from .flame import RisingNoise
 
 def identify_flow(s):
     """Use the scene to resolve the sign of the otherwise undirected patch axes."""
-    if s.score("smoke") > 0.35 and s.peak("smoke") > 0.13 and s.peak("sky") > 0.41:
+    plume = s.score("smoke") > 0.35 and s.peak("smoke") > 0.13
+    if s.source == "student":
+        plume = s.peak("smoke") > 0.18 and (
+            s.score("smoke") > 0.78 or (s.score("smoke") > 0.21 and s.peak("building") > 0.55)
+        )
+    if plume and s.peak("sky") > 0.41:
         air = smooth(s.field("sky"), 0.21, 0.59)
         buildings = smooth(s.field("building"), 0.10, 0.36)
         smoke = smooth(s.field("smoke"), 0.07, max(0.18, s.peak("smoke")))
