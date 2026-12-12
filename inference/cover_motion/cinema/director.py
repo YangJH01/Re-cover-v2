@@ -24,6 +24,7 @@ from .graphics import (
     dots,
     light_source,
     moonlight,
+    starlight,
 )
 from .pigment import GrainScene, PigmentScene, grain, striped
 from .print_light import ReliefLight, Sheen, border, caption_margin, faint_sweep, hard_surface, inset_window
@@ -257,6 +258,16 @@ def direct(s, regions, strength, fill):
         and s.peak("cloud") > 0.45
         and max(s.peak("building"), s.peak("water")) > 0.36
     ):
+        # When a lake and sky were both mistaken for a snow scene,
+        # validate the proposed water against the independent material map.
+        if s.peak("water") > 0.60 and s.score("water", "lake", "sea") > 0.42:
+            material = s.field("water")
+            for part in find(regions, "water lake sea"):
+                if part.mask.mean() > 0.035 and material[part.mask > 0].mean() > 0.55:
+                    water = shore(s, regions, strength)
+                    if water is not None:
+                        return water
+                    break
         return WeatherScene(s, strength, regions, "moving-mist", preserve_lines=True)
     if scene.name == "rising-fire" and s.intent != "flame":
         # A red print or bright window is not sufficient evidence for sparks.
@@ -543,6 +554,10 @@ def compose(
     s.student = bool(advice and advice.get("source") == "student" and evidence.actors)
     s.intent = advice["motion"] if advice else ""
     scene = direct(s, regions, strength, fill)
+    if s.student and scene.name in ("light-sweep", "rising-smoke", "shore", "floating-lights"):
+        sky = starlight(s, strength, regions)
+        if sky is not None:
+            scene = sky
     if isinstance(scene, FlameScene):
         protect_burner(scene)
     if scene.name in (

@@ -538,6 +538,18 @@ def moonlight(s, strength):
     return None
 
 
+def starlight(s, strength, regions):
+    """Prefer a luminous sky to ripple distortion on a dark planet or star field."""
+    if s.score("space", "stars") < 0.82 or s.score("water", "sea", "lake") > 0.35:
+        return None
+    value = s.image.max(axis=2)
+    mid, high = np.percentile(value[::3, ::3], [50, 99.7])
+    if mid > 92 or high - mid < 30:
+        return None
+    sky = RadianceScene(s, strength, "starlight", regions)
+    return sky if np.mean(sky.control > 0.12) >= 0.007 else None
+
+
 class RadianceScene(Scene):
     """Evolving local light sources selected from existing pigment and contrast."""
 
@@ -560,6 +572,29 @@ class RadianceScene(Scene):
         self.shape = (max(42, self.w // 3), max(42, self.h // 3))
         self.orig = rgb
         self.strokes = kind == "ink-light"
+        if kind == "starlight":
+            # A relative exposure keeps dim stars visible. Phases are shared
+            # within each connected highlight, separate from the broad sweep.
+            mid, high = np.percentile(value[::3, ::3], [50, 99.7])
+            detail = value - blur(value, max(1.0, 2.4 * u))
+            points = smooth(detail, 8, 44) * smooth(value, mid, high)
+            field = smooth(value, mid + 0.08 * (high - mid), high)
+            field = 0.8 * field + 0.90 * points + 0.45 * blur(points, max(1.0, 1.6 * u))
+            self.path = tau * (0.91 * self.x / self.w + 0.31 * self.y / self.h)
+            if s.score("stars") > 0.65:
+                if s.peak("sky") > 0.60:
+                    field *= smooth(s.field("sky"), 0.03, 0.42)
+                field *= 1 - smooth(s.field("mountain"), 0.25, 0.65)
+                count, ids = cv2.connectedComponents(np.uint8(detail > 5))
+                phase = np.random.default_rng(156).uniform(0, tau, count).astype(np.float32)
+                phase[0] = 0
+                self.path += phase[ids]
+            edge = np.minimum.reduce([self.x, self.w - 1 - self.x, self.y, self.h - 1 - self.y])
+            self.guard = np.maximum.reduce([s.guard, print_strokes(s), 1 - smooth(edge, 2 * u, 16 * u)])
+            self.control = np.clip(field, 0, 1)
+            self.emission = field[..., None] * (rgb + 78)
+            self.rim = tau * (1.4 * self.x / self.w + 0.64 * self.y / self.h)
+            return
         if self.strokes:
             mask = (ink > 0.53).astype(np.uint8)
             # Thin, low-contrast geometry on a gradient can be less distant

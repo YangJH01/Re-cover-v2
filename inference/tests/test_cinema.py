@@ -18,10 +18,16 @@ from inference.cover_motion.cinema.actor import (
     save_details,
 )
 from inference.cover_motion.cinema.choice import ChoiceHead, load_choice, save_choice
-from inference.cover_motion.cinema.director import Direction, artwork, compose, framed_fabric
+from inference.cover_motion.cinema.director import Direction, artwork, compose, direct, framed_fabric
 from inference.cover_motion.cinema.featured import dripping_paint, enrich
 from inference.cover_motion.cinema.garment import garment
-from inference.cover_motion.cinema.graphics import RadianceScene, WheelScene, light_source, moonlight
+from inference.cover_motion.cinema.graphics import (
+    RadianceScene,
+    WheelScene,
+    light_source,
+    moonlight,
+    starlight,
+)
 from inference.cover_motion.cinema.grounding import (
     Region,
     Suggestion,
@@ -58,7 +64,7 @@ from inference.cover_motion.cinema.vision import CHOICES, agreement
 from inference.cover_motion.cinema.weather import WeatherScene, envelopes, sky_glow
 from inference.cover_motion.evidence import Evidence
 from inference.cover_motion.studio.buoyancy import BuoyancyScene
-from inference.cover_motion.studio.painting import QuillScene
+from inference.cover_motion.studio.painting import QuillScene, speckle_mask
 from inference.cover_motion.studio.shapes import OrbitScene
 from inference.cover_motion.studio.water import TideScene
 from inference.tests.test_studio import blank
@@ -218,6 +224,69 @@ class RegionTests(unittest.TestCase):
 
 
 class LayerTests(unittest.TestCase):
+    def test_snow_hypothesis_yields_to_a_lake_only_with_material_support(self):
+        rgb = np.full((156, 225, 3), (95, 112, 140), np.uint8)
+        rgb[106:136:4] = (151, 170, 185)
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["sky"][:10] = 1
+        fields["cloud"] = fields["sky"].copy()
+        water = np.zeros_like(text, np.uint8)
+        water[104:138] = 1
+        parts = [proposal("water", "ripple", water, 0.94)]
+        for aligned in (False, True):
+            fields["water"][:] = 0
+            if aligned:
+                fields["water"][12:16] = 1
+            else:
+                fields["water"][:3] = 1
+            s = Direction(rgb, pred, fields, text, Evidence(concepts={"snow": -2.0, "lake": -2.4}))
+            s.student = True
+            result = direct(s, parts, 1, Inpaint(None))
+            self.assertEqual(result.name, "shore" if aligned else "moving-mist")
+
+    def test_plain_cloud_path_keeps_the_inset_rules_even_in_high_wind(self):
+        rgb = np.full((240, 320, 3), 148, np.uint8)
+        cv2.rectangle(rgb, (31, 40), (284, 190), (249, 249, 249), 1)
+        pred, guard, fields = blank(*rgb.shape[:2])
+        fields["sky"][:] = 1
+        fields["cloud"] = np.ones_like(fields["sky"])
+        layer = WeatherScene(Direction(rgb, pred, fields, guard, Evidence()), 2, [], "canopy")
+        self.assertTrue(layer.fixed[75:149, 284].all())
+        self.assertTrue(layer.fixed[40, 50:234].all())
+        self.assertLess(layer.fixed.mean(), 0.10)
+        for t in (0.05, 0.44, 0.81):
+            frame = layer.frame(t)
+            np.testing.assert_array_equal(frame[60:170, 284], rgb[60:170, 284])
+            self.assertLess(frame[67:165, 274:281].max(), 215)
+
+    def test_identical_margin_marks_are_not_free_floating_lights(self):
+        rgb = np.zeros((320, 320, 3), np.uint8)
+        for x, y in [(264, 286), (276, 286), (288, 286), (264, 230), (30, 31)]:
+            cv2.circle(rgb, (x, y), 4, (225, 225, 225), -1)
+        pred, text, fields = blank(320, 320)
+        dots = speckle_mask(Direction(rgb, pred, fields, text, Evidence()))
+        self.assertFalse(dots[277:295, 256:298].any())
+        self.assertTrue(dots[230, 264])
+        self.assertTrue(dots[31, 30])
+
+    def test_a_night_field_uses_existing_emission_and_keeps_text_fixed(self):
+        rgb = np.full((180, 260, 3), 18, np.uint8)
+        cv2.circle(rgb, (140, 77), 38, (84, 96, 140), -1)
+        for x, y in [(36, 39), (164, 85), (91, 122)]:
+            cv2.circle(rgb, (x, y), 2, (225, 225, 233), -1)
+        pred, text, fields = blank(*rgb.shape[:2])
+        text[:58] = 1
+        s = Direction(rgb, pred, fields, text, Evidence(concepts={"stars": -2.0}))
+        light = starlight(s, 1, [])
+        self.assertIsNotNone(light)
+        frames = np.array([light.frame(i / 8) for i in range(8)])
+        changes = np.ptp(frames, axis=0)
+        self.assertGreater(changes[67:100, 109:172].mean(), 10)
+        self.assertFalse(changes[:50].any())
+        np.testing.assert_array_equal(light.frame(0), light.frame(1))
+        s.context["lake"] = -2.0
+        self.assertIsNone(starlight(s, 1, []))
+
     def test_paint_on_a_wall_must_reach_the_filament_detector(self):
         rgb = np.full((161, 236, 3), 170, np.uint8)
         pred, text, fields = blank(*rgb.shape[:2])

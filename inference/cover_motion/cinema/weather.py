@@ -137,6 +137,22 @@ def sky_glow(s, parts, strength):
     return VeilScene(s, strength, field, parts)
 
 
+def print_rules(image, u):
+    """Trace thin white rules even when the scene is allowed to move freely."""
+    light = image.min(axis=2)
+    strokes = np.zeros_like(light)
+    for src, mask in ((light, strokes), (light.T, strokes.T)):
+        bright = cv2.morphologyEx(src, cv2.MORPH_TOPHAT, np.ones((1, max(5, 2 * round(5 * u) + 1)), np.uint8))
+        ink = np.uint8((bright > 16) & (src >= 212))
+        # Suppress separate leaves, roots and speckles. An almost unbroken
+        # line is stronger evidence for a printed bar than a bright patch.
+        span = max(12, round(0.17 * len(src)))
+        gap = max(3, 2 * round(2 * u) + 1)
+        ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((gap, 1), np.uint8))
+        mask[:] |= cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((span, 1), np.uint8))
+    return strokes
+
+
 def structural_edges(gray, u):
     """Separate continuous straight contours from dotted patterns in a print."""
     lines = cv2.HoughLinesP(
@@ -185,6 +201,14 @@ class WeatherScene(Scene):
         super().__init__(s.image, strength, kind, print_strokes(s))
         u = self.unit
         fixed, free = envelopes(s, regions)
+        # A thin overprint can sit directly on top of sky or foliage.
+        # Limit the sampling field as well as protecting the final pixels.
+        rules = print_rules(s.image, u)
+        if rules.any():
+            ink = cv2.dilate(rules, kernel(max(1, 2 * u)))
+            fixed = np.maximum(fixed, ink)
+            self.guard = np.maximum(self.guard, ink)
+            free *= smooth(cv2.distanceTransform(1 - ink, cv2.DIST_L2, 5), 1.5 * u, 26 * u)
         if preserve_lines:
             strokes = structural_edges(cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY), u)
             fixed = np.maximum(fixed, strokes)
