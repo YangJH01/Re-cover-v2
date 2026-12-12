@@ -52,6 +52,36 @@ python -m inference.cover_motion cover.jpg --model outputs/lite --out outputs/lo
 
 `--bits 8`은 ONNX Runtime의 MatMulNBits 연산으로 상수 행렬 가중치를 대칭 8비트, 블록 64개 단위로 압축한다. 활성값과 합성곱에는 부동소수점 연산을 쓴다. 크기 절감과 실행 속도는 별도로 비교한다. `--bits 32`를 기준으로 두면 런타임을 바꾼 영향과 압축 효과를 구분할 수 있다. 두 경우 모두 `--device cuda`와 `--encoder`는 사용할 수 없다. `--motion-only`, `--no-layers`, `--save-maps`는 두 실행 환경에서 같은 의미다.
 
+## Studio 연출과 모델 확인
+
+같은 입력 그림을 서로 다른 모델 구성으로 비교할 수 있다. 아래 예시는 Studio용 가중치가 있는 로컬 디렉터리를 사용한다. 저장소에는 연구용 체크포인트와 학습 미리보기가 들어 있지 않다. 아래의 기존 제어 모델 학습만 실행하면 Studio 전용 예측 계층은 만들어지지 않는다.
+
+```powershell
+python -m inference.cover_motion cover.jpg --model studio-model --out outputs/studio --studio --save-maps --size 640 --seconds 6 --fps 24 --frame-workers 4
+python -m inference.cover_motion cover.jpg --model studio-model --out outputs/compact --studio --compact --save-maps --size 640 --seconds 6 --fps 24 --frame-workers 4
+```
+
+`--studio`는 재질 모델과 레이어를 사용하므로 `--motion-only`, `--no-layers`와 함께 쓸 수 없다. 기존 제어 모델과 재질 모델만 있어도 같은 합성기를 실행할 수 있다. 이 경우 시간 변화 예측과 추가 장면 정보가 빠진다. Studio를 끈 상태에서 원래의 제어 모델 동작도 비교할 수 있다.
+
+| 추가 파일 | 입력과 역할 |
+|---|---|
+| `activity.safetensors` | 약 576패치의 DINOv2 특징과 명암 구조에서 광류 크기, 색 변화의 순위, 왕복 운동축 두 성분을 구한다. |
+| `surface.safetensors` | 국소 특징과 이미지 평균에서 29개 재질·장면 지도, 46개 전역 개념 점수를 구한다. |
+| `depth.safetensors` | 깊이 디코더가 DINOv2의 3·6·9·12층 특징을 공유한다. 큰 값일수록 가까운 상대 거리다. |
+| `scene.onnx` | [SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-384)의 시각 부분과 미리 계산한 고정 문구의 투영값으로 전역 점수를 대체한다. |
+
+CPU용 내보내기에서는 앞의 세 예측 계층도 `motion.onnx`에 포함한다. `--compact` 또는 `scene.onnx`가 없는 경우 외형 학생의 전역 출력을 사용하며 작은 격자에서 계산을 공유한다. 정밀 경로의 외형·거리 지도는 약 1,296패치를 사용한다. PyTorch 경로에서도 선택한 `scene.onnx`가 있다면 ONNX Runtime이 필요하다. `requirements-lite.txt`는 CPU 내보내기 결과를 실행하는 용도다.
+
+**무엇을 학습했나**
+
+- [미리보기 처리](preview.py)는 첫 장과 뒤 프레임의 연속 광류 및 RGB 차이로 학습 표적을 만든다. 추론 시 입력은 첫 장뿐이다. 각 패치의 순위는 한 그림 안에서 비교한다. [운동 예측](activity.py)에는 축을 180도 돌려도 값이 같은 cos(2θ), sin(2θ)를 사용한다. 왕복하는 머리카락의 방향이 상쇄되는 문제를 줄인다.
+- [외형 학생](surface.py)은 위치별 교사 점수와 전역 점수를 함께 예측한다. [거리 디코더](depth.py)는 [Depth Anything V2 Small](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf)의 투영을 기존 인코더의 특징에 맞춰 조정한 뒤 학습했다. 이 지도는 깊이 교사와의 일치도를 측정할 수 있지만 실측 거리의 정답을 제공하지 않는다.
+- [장면 선택](studio/director.py)은 예측 지도와 실제 외곽선을 확인한다. 합성기는 원화에서 레이어를 나누고 주기적인 변형, 빛, 흐름, 입자 운동을 계산한다. 시간과 궤적에는 설계한 규칙이 포함된다. 곡명이나 정답 좌표는 입력에 쓰지 않는다.
+
+`--save-maps`에서 `prediction`은 기존 제어 출력, `activity`는 원시 시간 변화 예측, `motion_rank`와 `color_rank`는 보간·변환한 상대 순위다. `depth`는 상대 거리, `applied`는 합성 가중치, `guard`는 원화 복원 비율이다. `material_*`, `score_*`는 추가 모델이 있을 때 기록한다. 선택한 물체의 운동 크기와 실제로 변한 픽셀은 결과 영상에서 함께 확인한다.
+
+훈련과 검증의 작성자 및 유사 이미지를 분리했다. 새 작성자의 GIF 151개에서 첫 장만 넣고 광류 상위 25% 패치를 찾는 평균 AP는 기존 제어 로짓 0.3359, 새 순위 출력 0.4713이었다. 방향성이 확인된 150개에서 두 크기의 경계 접선을 조합한 기준은 평균 27.33°, 새 예측은 23.91°였다. 이는 프레임에서 측정한 변화와의 일치도다. 어떤 표지에 어떤 효과를 넣어야 좋을지나 시청자의 선호는 별도로 검증해야 한다.
+
 ## 움직임 학습
 
 직접 제작했거나 학습이 허용된 원화와 지도를 준비한다. 아래 예시는 `data/corpus/`에 입력 자료를 두고 `outputs/` 아래에 결과를 남긴다.

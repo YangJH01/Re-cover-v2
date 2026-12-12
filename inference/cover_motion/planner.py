@@ -53,9 +53,16 @@ class TextGuard:
         model.setUnclipRatio(1.5)
         self.model = model
 
-    def __call__(self, image):
+    def __call__(self, image, *, small_print=False):
         mask = np.zeros(image.shape[:2], np.uint8)
-        boxes, _ = self.model.detect(cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+        bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        boxes, _ = self.model.detect(bgr)
+        if small_print and not len(boxes):
+            self.model.setInputSize(640, 640)
+            try:
+                boxes, _ = self.model.detect(bgr)
+            finally:
+                self.model.setInputSize(480, 480)
         for box in boxes:
             cv2.fillPoly(mask, [box], 1)
         return mask.astype(np.float32)
@@ -102,21 +109,21 @@ def refine_cutout(image, seed, prior):
     return result
 
 
-def isolate(image, prior, *, hair=False):
+def isolate(image, prior, *, hair=False, wide=False):
     """Refine one localized fabric/hair proposal. Reject a catastrophic flood."""
     h, w = image.shape[:2]
     if peak(prior) <= 0 or min(h, w) < 32:
         return None
     prob = cv2.resize(prior, (w, h), interpolation=cv2.INTER_LINEAR) / peak(prior)
     seed = (prob > 0.68).astype(np.uint8)
-    if not 0.008 < seed.mean() < 0.42:
+    if not 0.008 < seed.mean() < (0.72 if wide else 0.42):
         return None
     far = cv2.distanceTransform(1 - seed, cv2.DIST_L2, 3) > 0.34 * min(h, w)
     labels = np.full((h, w), cv2.GC_PR_BGD, np.uint8)
     labels[far] = cv2.GC_BGD
-    if hair:
-        # A similarly colored garment can be connected to the hair. Keep
-        # GrabCut inside the region where a hair displacement is supported.
+    if hair or wide:
+        # A garment can join a lock of hair, and a flagpole can touch the cloth.
+        # Keep the graph cut near the region supported by the semantic probe.
         labels[prob < SUPPORT_FLOOR] = cv2.GC_BGD
     labels[prob > 0.58] = cv2.GC_PR_FGD
     labels[prob > 0.93] = cv2.GC_FGD
@@ -130,7 +137,7 @@ def isolate(image, prior, *, hair=False):
     keep = support > max(8, 0.025 * seed.sum())
     keep[0] = False
     fg = keep[groups].astype(np.uint8)
-    if not 0.01 < fg.mean() < min(0.48, 2.6 * seed.mean()):
+    if not 0.01 < fg.mean() < min(0.81 if wide else 0.48, 2.6 * seed.mean()):
         return None
     return fg
 
