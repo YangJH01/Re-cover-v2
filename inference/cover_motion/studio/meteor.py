@@ -140,6 +140,7 @@ class MeteorScene(Scene):
         super().__init__(image, strength, "meteor", guard)
         h, w = self.h, self.w
         self.path, self.branch = trail
+        self.fragments = ()
         u = self.unit
         f = image.astype(np.float32)
         r, g, b = f.transpose(2, 0, 1)
@@ -250,11 +251,49 @@ class MeteorScene(Scene):
             amount = smooth(head, start - 0.015, start + 0.04) * (1 - smooth(head, end - 0.02, end + 0.043))
             heat = self.secondary * smooth(delta, -0.005, 0.006) * (1 - smooth(delta, 0.02, 0.19))
             frame += (heat * amount * s)[..., None] * self.pink
-            self._spark(frame, sec, head, s * 0.95 * amount, 0.50, self.pink, 1 - 0.20 * self.occlusion)
+            self._spark(
+                frame,
+                sec,
+                head,
+                s * 0.95 * amount,
+                0.50,
+                self.pink,
+                1 - 0.20 * self.occlusion,
+            )
+        for t, drift, delay, radius, lifetime in self.fragments:
+            elapsed = (p - t) / lifetime
+            if not 0 < elapsed < 1:
+                continue
+            # The fragments coast and fall behind the leading light. Their
+            # separation starts at zero and increases with elapsed time.
+            fy = front - delay * elapsed * (1 - 0.18 * elapsed)
+            if not 0.01 < fy < 0.99:
+                continue
+            row = fy * self.h
+            col = float(np.interp(row, np.arange(self.h), self.path)) + drift * elapsed * u
+            if not 0 <= col < self.w:
+                continue
+            vis = self.occlusion[min(self.h - 1, int(row)), int(col)]
+            if vis < 0.1:
+                continue
+            fade = smooth(elapsed, 0, 0.16) * (1 - smooth(elapsed, 0.32, 1)) * s * vis
+            pad = max(3, round(radius * u * 7))
+            r = np.s_[
+                max(0, int(row) - pad) : min(self.h, int(row) + pad + 1),
+                max(0, int(col) - pad) : min(self.w, int(col) + pad + 1),
+            ]
+            tx, ty = self.x[r] - col, self.y[r] - row
+            tangent = float(self.path[min(self.h - 1, int(row) + 1)] - self.path[int(row)])
+            glow = np.exp(-((tx - ty * tangent) ** 2 + 0.32 * ty**2) / max(0.48, (radius * u) ** 2))
+            frame[r] += glow[..., None] * fade * (self.ice + 63)
         shift = (
             (5.7 * np.sin(angle + 0.007 * self.y / u) + 1.64 * np.sin(2 * angle - 0.012 * self.y / u))
             * self.drift
             * u
             * s
         )
-        return remap(frame, self.x - shift, self.y + u * s * 0.91 * cos(angle + 0.45) * self.drift)
+        return remap(
+            frame,
+            self.x - shift,
+            self.y + u * s * 0.91 * cos(angle + 0.45) * self.drift,
+        )

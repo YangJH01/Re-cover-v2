@@ -69,6 +69,7 @@ class RibbonScene(Scene):
         super().__init__(image, strength, "printed-ribbon", guard)
         self.matte = mask
         self.cutout = mask
+        self.shadow = None
         self.plate, self.rgba = split_layer(image, mask, unit)
         order = centers[:, 1].argsort()
         top, bottom = order[0], order[-1]
@@ -115,7 +116,10 @@ class RibbonScene(Scene):
         self.harmonic = tau * (xx * 1.43 - 0.12 * yy)
         self.control = mask * (self.amp / (2.93 * unit * max(0.01, strength))).clip(0, 1)
         self.extra = {"lettering": detected * mask, "free_ends": self.tips * mask}
-        self.info = {"bands": len(boxes), "letter_attachment": round(float(mask[detected > 0].mean()), 4)}
+        self.info = {
+            "bands": len(boxes),
+            "letter_attachment": round(float(mask[detected > 0].mean()), 4),
+        }
 
     def draw(self, p, angle):
         wave = self.wave - 2 * angle
@@ -125,4 +129,14 @@ class RibbonScene(Scene):
         dx, dy = self.steer(dx, dy, 0.10)
         fg = remap(self.rgba, self.x - dx, self.y - dy, clear=True)
         shade = 1 + self.strength * (0.059 * np.cos(wave) + 0.023 * np.sin(short)) * self.shading
-        return self.plate * (1 - fg[:, :, 3:]) + fg[:, :, :3] * shade[..., None]
+        plate = self.plate
+        if self.shadow is not None:
+            # Cast from the moving contour, including only the delta from the painted shadow.
+            moving = cv2.GaussianBlur(fg[:, :, 3], (0, 0), max(1, 6 * self.unit))
+            offset = round(5 * self.unit)
+            change = moving - self.shadow
+            if 0 < offset < self.h:
+                change[offset:] = change[:-offset].copy()
+                change[:offset] = 0
+            plate = plate * (1 - 0.24 * change * self.tips.clip(0, 1))[..., None]
+        return plate * (1 - fg[:, :, 3:]) + fg[:, :, :3] * shade[..., None]

@@ -1,0 +1,254 @@
+"""Regional motion and layer regression tests on synthetic artwork, without model downloads."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from inference.cover_motion.activity import DynamicsHead, load_activity, save_activity
+from inference.cover_motion.animate import CoverAnimator
+from inference.cover_motion.cinema.director import Direction, compose
+from inference.cover_motion.cinema.garment import garment
+from inference.cover_motion.cinema.graphics import light_source
+from inference.cover_motion.cinema.grounding import (
+    Region,
+    Suggestion,
+    select_mask,
+    suggestions,
+)
+from inference.cover_motion.cinema.matting import Inpaint, matte, narrow_part
+from inference.cover_motion.cinema.objects import over
+from inference.cover_motion.cinema.print_light import caption_margin
+from inference.cover_motion.cinema.select import animal_scene, object_scene
+from inference.cover_motion.cinema.vision import agreement
+from inference.cover_motion.cinema.weather import envelopes
+from inference.cover_motion.evidence import Evidence
+from inference.tests.test_studio import blank
+
+
+class RegionTests(unittest.TestCase):
+    def test_both_prompt_orders_must_agree_above_the_threshold(self):
+        first = {"flow": 0.84, "spin": 0.16}
+        second = {"spin": 0.26, "flow": 0.74}
+        self.assertEqual(agreement([first, second])["motion"], "flow")
+        for uncertain in ({"spin": 0.9, "flow": 0.1}, {"spin": 0.46, "flow": 0.54}):
+            self.assertEqual(agreement([first, uncertain])["motion"], "")
+
+    def test_cinema_configuration_errors_do_not_load_heavy_models(self):
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaises(ValueError):
+                CoverAnimator(Path(root), low_memory=True)
+            with self.assertRaises(ValueError):
+                CoverAnimator(Path(root), cinema=Path(root), motion_only=True)
+            with self.assertRaisesRegex(FileNotFoundError, "motion.onnx"):
+                CoverAnimator(Path(root), cinema=Path(root))
+
+    def test_reject_bad_response_geometry(self):
+        pred, text, fields = blank(74, 102)
+        for bad in (
+            np.zeros((4, 1)),
+            np.zeros((4, 0, 0)),
+            np.zeros((3, 12, 16)),
+            np.zeros((4, 1, 2)),
+            np.full((4, 12, 16), np.inf),
+        ):
+            ev = Evidence(response=bad, activity=np.zeros((4, 12, 16), np.float32))
+            with self.assertRaisesRegex(ValueError, "response maps"):
+                Direction(np.zeros((74, 102, 3), np.uint8), pred, fields, text, ev)
+
+    def test_only_bounded_recognized_proposals_are_parsed(self):
+        good = {
+            "label": "  Paper  Kite ",
+            "bbox_2d": [100, 200, 900, 800],
+            "action": "float",
+        }
+        bad = [
+            {"bbox_2d": b}
+            for b in (
+                [0, 0, 10],
+                [0, 0, False, 1000],
+                [9, 0, 2, 10],
+                [5, 8, 1001, 90],
+                [1, 1, 90, float("nan")],
+                ["5", 0, 20, 80],
+            )
+        ] + [{"action": "open"}, {"action": []}, {"label": "a\nb"}, {"label": " "}]
+        for change in bad:
+            self.assertEqual(suggestions(json.dumps([good | change])), [])
+        for partial in ("", "[{", "[]", "[" * 2000, " " * 8193, None):
+            self.assertEqual(suggestions(partial), [])
+        picks = suggestions("```json\n" + json.dumps([good] * 9) + "\n```")
+        self.assertLessEqual(len(picks), 6)
+        self.assertEqual(picks[0].label, "paper kite")
+        np.testing.assert_allclose(picks[0].pixels(320, 180), [32, 36, 288, 144])
+
+    def test_contained_stable_shape_beats_a_stray_high_confidence_sliver(self):
+        box = Suggestion("kite", (0.25, 0.2, 0.75, 0.8), "float")
+        masks = np.full((3, 60, 100), -4, np.float32)
+        masks[0, 4:10, 2:20] = 4
+        masks[1, 17:43, 31:69] = 4
+        masks[2, :, :] = 4
+        region = select_mask(masks, [0.99, 0.75, 0.96], box)
+        np.testing.assert_array_equal(region.mask, masks[1] > 0)
+        self.assertIsNone(select_mask(masks, [0.99, np.nan, 0.96], box))
+
+    def test_matching_output_width_does_not_allow_a_swapped_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "response.safetensors"
+            save_activity([DynamicsHead(width=48)], path, response=True)
+            with self.assertRaises(ValueError):
+                load_activity(path, "cpu")
+            self.assertEqual(load_activity(path, "cpu", response=True).heads[0].width, 48)
+
+
+class LayerTests(unittest.TestCase):
+    def test_moving_eye_inside_a_title_keeps_bright_letter_strokes(self):
+        image = np.full((184, 208, 3), 22, np.uint8)
+        area = np.zeros(image.shape[:2], np.uint8)
+        cv2.circle(area, (100, 85), 17, 1, -1)
+        image[area > 0] = (22, 104, 43)
+        cv2.circle(image, (100, 85), 15, (244, 245, 247), 4)
+        prior, guard, m = blank(*area.shape)
+        guard[50:120, 70:130] = 1
+        s = Direction(image, prior, m, guard, Evidence(concepts={"animal": 0.0}))
+        eye = Region(Suggestion("eye", (0.38, 0.33, 0.61, 0.61), "glow"), area, 0.88)
+        scene = animal_scene(s, [eye], 1)
+        a, b = scene.frame(0.04), scene.frame(0.37)
+        self.assertTrue(np.any(a != b))
+        white = image.min(2) > 225
+        np.testing.assert_array_equal(a[white], image[white])
+        np.testing.assert_array_equal(b[white], image[white])
+
+    def test_reject_unexpected_paint_checkpoint_before_loading(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "paint.pt"
+            path.write_bytes(b"not a model")
+            area = np.zeros((40, 40), np.uint8)
+            with self.assertRaisesRegex(ValueError, "Unexpected Big-LaMa"):
+                Inpaint(path)(np.dstack([area] * 3), area, 2)
+
+    def test_printed_margin_needs_an_edge_and_type(self):
+        rgb = np.full((160, 200, 3), 228, np.uint8)
+        rgb[112:] = 248
+        pred, text, fields = blank(*rgb.shape[:2])
+
+        def check():
+            return caption_margin(Direction(rgb, pred, fields, text, Evidence()))
+
+        self.assertFalse(check().any())
+        text[129:137, 40:120] = 1
+        mask = check()
+        self.assertTrue(mask[116:].all())
+        self.assertFalse(mask[:100].any())
+        rgb[:] = np.linspace(208, 249, len(rgb), dtype=np.uint8)[:, None, None]
+        self.assertFalse(check().any())
+
+    def test_drape_has_a_stationary_top_and_a_separate_water_layer(self):
+        rgb = np.full((200, 240, 3), 208, np.uint8)
+        rgb[132:] = (46, 105, 155)
+        rgb[138::8] = (116, 165, 211)
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["apparel"][:] = 0.81
+        fields["water"][12:] = 0.92
+        cloth = np.zeros_like(text, np.uint8)
+        cv2.fillConvexPoly(cloth, np.array([[90, 39], [130, 39], [166, 181], [61, 181]]), 1)
+        rgb[cloth > 0] = (193, 50, 31)
+        water = np.uint8((cloth == 0) & (np.arange(200)[:, None] >= 132))
+        parts = [
+            Region(Suggestion("dress", (0.25, 0.2, 0.7, 0.9), "flutter"), cloth, 0.92),
+            Region(Suggestion("ocean", (0, 0.65, 1, 1), "ripple"), water, 0.94),
+        ]
+        scene = garment(Direction(rgb, pred, fields, text, Evidence()), parts, 1, Inpaint())
+        self.assertEqual(scene.info["backdrop"], "shore")
+        a, b = scene.frame(0.1), scene.frame(0.68)
+        np.testing.assert_array_equal(a[38:58, 76:143], b[38:58, 76:143])
+        self.assertTrue(np.any(a[143:, 55:176] != b[143:, 55:176]))
+        self.assertTrue(np.any(a[143:, :46] != b[143:, :46]))
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_lit_sign_changes_brightness_without_moving_print(self):
+        rgb = np.full((142, 220, 3), 64, np.uint8)
+        mask = np.zeros_like(rgb[..., 0])
+        cv2.line(mask, (17, 61), (191, 61), 1, 5)
+        rgb[mask > 0] = (255, 166, 135)
+        pred, text, fields = blank(*mask.shape)
+        sign = Region(Suggestion("neon sign", (0.08, 0.38, 0.9, 0.46), "glow"), mask, 0.9)
+        scene = light_source(Direction(rgb, pred, fields, text, Evidence()), [sign], 1)
+        a, b = scene.frame(0.15), scene.frame(0.43)
+        for frame in (a, b):
+            self.assertTrue(np.all(frame[mask > 0, 0] > 180))
+            self.assertTrue(np.all(frame[:5, :, 0] < 120))
+        self.assertTrue(np.any(a[mask > 0] != b[mask > 0]))
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_premultiplied_color_reconstructs_antialiased_edges(self):
+        rgb = np.full((100, 160, 3), (220, 242, 215), np.uint8)
+        cv2.circle(rgb, (80, 51), 23, (19, 38, 120), -1, cv2.LINE_AA)
+        mask = (rgb[..., 0] < 128).astype(np.uint8)
+        plate, rgba = matte(rgb, mask, Inpaint())
+        np.testing.assert_allclose(over(plate, rgba), rgb, atol=0.00005)
+        self.assertTrue(np.any((rgba[..., 3] > 0) & (rgba[..., 3] < 1)))
+        self.assertTrue(np.all(plate[mask > 0] == rgb[0, 0]))
+        for invalid in (np.zeros_like(mask), np.ones_like(mask)):
+            with self.assertRaises(ValueError):
+                matte(rgb, invalid, Inpaint())
+
+    def test_thin_attached_strand_is_separated_from_its_broad_support(self):
+        rgb = np.full((200, 240, 3), 244, np.uint8)
+        rgb[30:175, 108:117] = 26
+        mask = np.zeros(rgb.shape[:2], np.uint8)
+        mask[30:175, 97:136] = 1
+        refined = narrow_part(rgb, mask)
+        self.assertGreater(refined[32:173, 111:115].mean(), 0.95)
+        self.assertLess(refined.sum(), 0.55 * mask.sum())
+        self.assertFalse(refined[:, 124:].any())
+
+    def test_cropped_palm_leaf_stays_attached_to_poster(self):
+        rgb = np.full((192, 240, 3), 232, np.uint8)
+        mask = np.zeros(rgb.shape[:2], np.uint8)
+        cv2.fillConvexPoly(mask, np.array([[20, 22], [128, 22], [171, 128], [20, 62]]), 1)
+        rgb[mask > 0] = (23, 92, 27)
+        pred, text, fields = blank(*mask.shape)
+        fields["foliage"] = np.full_like(fields["hair"], 0.95)
+        signals = Direction(rgb, pred, fields, text, Evidence())
+        part = Region(Suggestion("palm frond", (0.08, 0.1, 0.72, 0.69), "sway"), mask, 0.92)
+        scene = object_scene(signals, [part], 1, Inpaint())
+        self.assertEqual(scene.name, "stem")
+        a, b = scene.frame(0.0), scene.frame(0.25)
+        np.testing.assert_array_equal(a, scene.frame(1.0))
+        np.testing.assert_array_equal(a[22, 25:103], b[22, 25:103])
+        self.assertTrue(np.any(a[95:] != b[95:]))
+
+    def test_suspended_subject_moves_without_dragging_print(self):
+        rgb = np.full((180, 240, 3), 244, np.uint8)
+        mask = np.zeros(rgb.shape[:2], np.uint8)
+        cv2.circle(mask, (104, 84), 36, 1, -1)
+        rgb[mask > 0] = (224, 39, 58)
+        rgb[:12] = (34, 42, 63)
+        pred, text, fields = blank(*mask.shape)
+        text[:12] = 1
+        part = Region(Suggestion("balloon", (0.27, 0.22, 0.63, 0.67), "float"), mask, 0.92)
+        ev = Evidence(response=np.full((4, 12, 16), 0.38, np.float32))
+        scene = compose(rgb, pred, fields, text, 1, ev, [part], Inpaint())
+        self.assertEqual(scene.name, "buoyant")
+        np.testing.assert_array_equal(scene.extra["region_masks"][0], mask)
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+        np.testing.assert_array_equal(scene.frame(0.25)[:12], rgb[:12])
+        self.assertTrue(np.any(scene.frame(0.25) != scene.frame(0.75)))
+        np.testing.assert_allclose(scene.extra["persistence"], 0.38, atol=1e-6)
+        still = compose(rgb, pred, fields, text, 0, ev, [part], Inpaint())
+        np.testing.assert_array_equal(still.frame(0.25), rgb)
+
+    def test_water_cannot_warp_a_solid_pier(self):
+        rgb = np.full((112, 208, 3), (35, 75, 96), np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        pier = np.zeros_like(text, np.uint8)
+        pier[65:82, 60:] = 1
+        part = Region(Suggestion("wooden pier", (0.28, 0.56, 1, 0.75), "protect"), pier, 0.9)
+        fixed, free = envelopes(Direction(rgb, pred, fields, text, Evidence()), [part])
+        self.assertTrue(np.all(fixed[pier > 0] == 1))
+        self.assertTrue(np.all(free[pier > 0] == 0))
+        self.assertTrue(np.all(free[:8] == 1))

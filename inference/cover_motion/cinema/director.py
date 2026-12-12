@@ -1,0 +1,281 @@
+"""Arbitrate grounded subjects, regional motion predictions and verified Studio geometry."""
+
+import cv2
+import numpy as np
+
+from ..studio.ambient import ambient
+from ..studio.core import patch
+from ..studio.director import Signals, principal
+from .featured import dripping_paint, enrich
+from .garment import garment
+from .graphics import (
+    DotsScene,
+    RadianceScene,
+    SphereScene,
+    WheelScene,
+    circle_evidence,
+    color_disk,
+    dots,
+    light_source,
+)
+from .pigment import PigmentScene, grain
+from .print_light import caption_margin, hard_surface
+from .rain import Shower
+from .select import animal_scene, find, object_scene
+from .shore import shore
+from .weather import WeatherScene
+
+
+class Direction(Signals):
+    def __init__(self, image, prediction, materials, detected, evidence):
+        super().__init__(image, prediction, materials, detected, evidence)
+        if evidence.response is None:
+            self.persistence = np.full(image.shape[:2], 0.18, np.float32)
+            self.energy = self.persistence
+            return
+        if (
+            evidence.response.ndim != 3
+            or evidence.response.shape[0] != 4
+            or not evidence.response.size
+            or not np.isfinite(evidence.response).all()
+            or (evidence.activity is not None and evidence.activity.shape[1:] != evidence.response.shape[1:])
+        ):
+            raise ValueError("Expected four finite response maps")
+        motion, _light, persistence, energy = evidence.response
+        self.persistence = patch(self.grid, persistence)
+        self.energy = patch(self.grid, energy)
+        if evidence.activity is not None:
+            # Relative movement kept its advantage on held-out artwork.
+            # Average probabilities before stretching the range within this image.
+            prior = 1 / (1 + np.exp(-evidence.activity[0].clip(-24, 24)))
+            self.motion = self.relative((motion + prior) * 0.5)
+
+
+def artwork(s, regions, strength):
+    image = s.image
+    # Look for a size-consistent family of marks before moving any one of them.
+    if s.detected.mean() < 0.18 and s.score("type") < 0.68:
+        grid = dots(image)
+        if grid is not None:
+            return DotsScene(s, strength, grid)
+    # Require both radial support and little or no overlap with printed text.
+    if s.score("type") < 0.7 and (
+        s.score("circle", "sphere", "space", "abstract") > 0.12
+        or find(regions, "disc circle wheel globe orb")
+    ):
+        for circle in circle_evidence(image):
+            score, x, y, r, count = circle
+            if score < 0.90:
+                continue
+            radius = min(r, 0.45 * min(image.shape[:2]))
+            i, j = np.ogrid[: image.shape[0], : image.shape[1]]
+            area = (i - y) ** 2 + (j - x) ** 2 < radius**2
+            if not area.any() or s.guard[area].mean() > 0.09:
+                continue
+            faces = find(regions, "portrait eye face hand")
+            if any(np.mean(subject.mask[area]) > 0.05 for subject in faces):
+                continue
+            if count >= 4 or (r < 0.22 * min(s.grid) and not find(regions, "planet globe")):
+                return WheelScene(s, strength, circle)
+        if s.score("circle", "sphere") > 0.5 and s.score("abstract") > 0.31:
+            disk = color_disk(image)
+            if disk is not None:
+                _, cx, cy, r, _ = disk
+                y, x = np.ogrid[: image.shape[0], : image.shape[1]]
+                if s.guard[(x - cx) ** 2 + (y - cy) ** 2 < r * r].mean() < 0.045:
+                    return WheelScene(s, strength, disk)
+    thumb = image[::4, ::4].astype(np.float32)
+    flat = (abs(thumb - np.median(thumb, (0, 1))).max(2) < 36).mean()
+    if flat > 0.58 and (s.detected.mean() > 0.12 or s.score("type") > 0.6):
+        return RadianceScene(s, strength, "ink-light", regions)
+    if s.score("glow") > 0.35 and (s.peak("building") > 0.3 or find(regions, "streetlight sign lamp neon")):
+        return RadianceScene(s, strength, "street-lights", regions)
+    if (
+        find(regions, "ring orbit triangle arc prism nebula diamond")
+        and s.score("space", "glow", "prism") > 0.27
+    ):
+        return RadianceScene(s, strength, "orbit-light", regions)
+    if find(regions, "burst core beam ray energy streak") and s.score("glow", "light", "space", "sun") > 0.19:
+        return RadianceScene(s, strength, "radiating", regions)
+    if (
+        find(
+            regions,
+            "bloom swirl aura spiral vortex smoke plume gradient liquid pigment texture",
+        )
+        and s.score("abstract", "fluid", "petals") > 0.08
+        and s.guard.mean() < 0.18
+    ):
+        return PigmentScene(s, strength, regions, "color-bloom")
+    return None
+
+
+def direct(s, regions, strength, fill):
+    scene = principal(s, strength)
+    if scene is None:
+        scene = ambient(s, strength)
+    animal = animal_scene(s, regions, strength)
+    if animal is not None:
+        return animal
+    if scene.name in (
+        "viscous-fabric",
+        "meteor",
+        "buoyancy",
+        "printed-ribbon",
+        "wind-hair",
+    ):
+        return enrich(scene, s, regions, fill)
+    lamp = light_source(s, regions, strength)
+    if lamp is not None:
+        return lamp
+    surface = hard_surface(s, regions, strength, scene)
+    if surface is not None:
+        return surface
+    if scene.name == "solar-bands" and s.score("circle") > 0.42:
+        rings = [circle for circle in circle_evidence(s.image) if circle[-1] >= 5 and circle[0] >= 1.21]
+        if rings:
+            return WheelScene(s, strength, rings[0])
+    if scene.name == "rising-smoke" and not find(regions, "raindrop rain"):
+        return scene
+    if scene.name == "feather" and not find(regions, "smoke vapor mist"):
+        return scene
+    drape = garment(s, regions, strength, fill)
+    if drape is not None:
+        return drape
+    if s.score("moon", "sphere", "planet") > 0.25:
+        for orb in find(regions, "moon sphere planet globe"):
+            _, _, w, h = cv2.boundingRect(orb.mask)
+            if 0.12 < orb.mask.mean() < 0.81 and 0.87 < w / h < 1.16 and s.guard[orb.mask > 0].mean() > 0.07:
+                return SphereScene(s, strength, orb)
+    if scene.name in (
+        "molten",
+        "cascade",
+        "solar-bands",
+        "eclipse",
+        "spectrum",
+        "signal-line",
+        "vortex",
+        "pulse",
+        "medallions",
+        "ink-flame",
+        "snowfall",
+        "wind-fabric",
+        "graphic-waves",
+        "rising-fire",
+        "afloat",
+        "window-light",
+    ):
+        return scene
+    pigment = dripping_paint(s, regions, strength, fill)
+    if pigment is not None:
+        return pigment
+    # A tiny leaf in an image full of foliage is not a stand-alone prop.
+    if (
+        s.intent == "foliage"
+        and s.peak("foliage") > 0.33
+        and s.score("type") > 0.38
+        and find(regions, "plant leaf")
+    ):
+        return WeatherScene(s, strength, regions, "canopy")
+    alternative = object_scene(s, regions, strength, fill)
+    if alternative is not None:
+        return alternative
+    if find(regions, "raindrops rain raindrop") and s.score("rain") > 0.26 and s.peak("water") > 0.3:
+        return Shower(s, strength)
+    if (
+        find(regions, "feather smoke plume vapor")
+        and s.peak("building") < 0.35
+        and (s.score("smoke") > 0.32 or find(regions, "plume"))
+    ):
+        return PigmentScene(s, strength, regions, "rolling-plume")
+    if s.intent == "flow" and find(regions, "swirl vortex spiral") and s.score("fluid", "abstract") > 0.33:
+        return PigmentScene(s, strength, regions, "color-bloom")
+    flowing = grain(s, regions, strength)
+    if flowing is not None:
+        return flowing
+    shoreline = shore(s, regions, strength)
+    if shoreline is not None:
+        return shoreline
+    clouds = find(regions, "cloud sky mist haze fog smoke")
+    trees = find(regions, "tree foliage leaf leaves palm forest grass plant")
+    if (
+        s.peak("building") > 0.36
+        and s.peak("sky") > 0.38
+        and (clouds or s.score("sky") > 0.24)
+        and scene.name != "rising-smoke"
+    ):
+        return WeatherScene(s, strength, regions, "moving-mist")
+    if (s.peak("foliage") > 0.39 and trees and (s.score("circle", "line") < 0.3 or find(trees, "frond"))) or (
+        clouds and s.peak("cloud") > 0.5 and s.peak("sky") > 0.46 and s.peak("water") < 0.49
+    ):
+        return WeatherScene(s, strength, regions, "canopy")
+    if scene.name in (
+        "light-sweep",
+        "paper-motion",
+        "floating-lights",
+        "spectral-type",
+        "atmosphere",
+        "texture-glide",
+        "cloud-drift",
+        "rolling-ink",
+        "suspended",
+        "sky-disc",
+        "grounded",
+        "ink-sweep",
+    ):
+        design = artwork(s, regions, strength)
+        if design is not None:
+            return design
+    return scene
+
+
+def compose(
+    image,
+    prediction,
+    materials,
+    text,
+    strength,
+    evidence,
+    regions,
+    fill,
+    *,
+    advice=None,
+):
+    if not materials:
+        raise ValueError("Cinema requires material maps")
+    s = Direction(image, prediction, materials, text, evidence)
+    s.intent = advice["motion"] if advice else ""
+    scene = direct(s, regions, strength, fill)
+    if advice:
+        scene.info["advice"] = advice
+    if scene.name in (
+        "snowfall",
+        "floating-lights",
+        "light-sweep",
+        "canopy",
+        "moving-mist",
+    ):
+        scene.guard = np.maximum(scene.guard, caption_margin(s))
+    if scene.name == "light-sweep":
+        scene.guard = np.maximum(scene.guard, np.clip((image.min(2).astype(np.float32) - 195) / 49, 0, 1))
+    if scene.name == "orbit-light":
+        for item in find(regions, "circle disc orb sphere"):
+            if item.action == "protect" and item.mask.mean() < 0.65:
+                scene.guard = np.maximum(scene.guard, item.mask)
+    if evidence.response is not None:
+        scene.extra.update(persistence=s.persistence, relative_motion=s.energy)
+    scene.info.update(
+        regions=[
+            {
+                "label": r.label,
+                "box": list(r.target.box),
+                "intent": r.action,
+                "quality": round(float(r.quality), 4),
+                "area": round(float(r.mask.mean()), 4),
+            }
+            for r in regions
+        ],
+    )
+    if regions:
+        scene.extra["regions"] = np.maximum.reduce([r.mask for r in regions])
+        scene.extra["region_masks"] = np.stack([r.mask for r in regions])
+    return s.describe(scene)

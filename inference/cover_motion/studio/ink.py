@@ -20,7 +20,7 @@ class Strand:
     release: float | None = None
 
 
-def recover_strokes(image, first):
+def recover_strokes(image, first, *, preserve_gaps=False):
     """Extend the semantic segment along strokes of the same dominant hue."""
     size = min(first.shape)
     inside = cv2.erode(first, kernel(size * 0.004)) > 0
@@ -37,11 +37,14 @@ def recover_strokes(image, first):
     gap = np.abs((hue.astype(np.float32) - mode + 90) % 180 - 90)
     near = (contrast > 18) & (gap < 13) & (image[:, :, hi] > 42)
     line = cv2.morphologyEx(
-        near.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((max(3, round(size * 0.014)), 1), np.uint8)
+        near.astype(np.uint8),
+        cv2.MORPH_CLOSE,
+        np.ones((max(3, round(size * 0.014)), 1), np.uint8),
     )
     line = cv2.morphologyEx(line, cv2.MORPH_OPEN, np.ones((max(5, round(size * 0.025)), 1), np.uint8))
     mask = biggest(near | (first > 0) | (line > 0))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel(max(1, size * 0.002)))
+    if not preserve_gaps:
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel(max(1, size * 0.002)))
     if not 0.72 * first.sum() < mask.sum() < 1.4 * first.sum():
         return None
     return mask
@@ -73,7 +76,9 @@ def strands(image, mask):
         r = float(np.median(count_by_row) * 0.5)
         # The tip is reconstructed from the local pigment and its own width.
         profile = cv2.GaussianBlur(
-            count_by_row.astype(np.float32)[:, None] * 0.5, (1, 0), max(0.8, size * 0.004)
+            count_by_row.astype(np.float32)[:, None] * 0.5,
+            (1, 0),
+            max(0.8, size * 0.004),
         ).ravel()
         path = cv2.GaussianBlur(cx.astype(np.float32)[:, None], (1, 0), max(1, size * 0.008)).ravel()
         parts.append(Strand(center, h, r, path, profile, pigment))
@@ -81,16 +86,20 @@ def strands(image, mask):
     return root, parts
 
 
-def prepare_ink(image, first):
+def prepare_ink(image, first, *, thin=False):
     if first is None:
         return None
-    mask = recover_strokes(image, first)
+    mask = recover_strokes(image, first, preserve_gaps=thin)
     if mask is None:
         return None
     root, parts = strands(image, mask)
-    if len(parts) < 3:
+    if len(parts) < (2 if thin else 3):
         return None
-    active = [s for s in parts if s.radius >= min(mask.shape) * 0.003 and s.length > 0.085 * min(mask.shape)]
+    active = [
+        s
+        for s in parts
+        if s.radius >= min(mask.shape) * (0.0019 if thin else 0.003) and s.length > 0.085 * min(mask.shape)
+    ]
     if len(active) < 2:
         return None
     active.sort(key=lambda s: s.radius * s.length * float(s.pigment.max()), reverse=True)
@@ -152,7 +161,10 @@ class InkScene(Scene):
         self.span = w
         self.bounds = (
             slice(max(0, y0 - round(0.045 * self.h)), self.h),
-            slice(max(0, x0 - round(0.05 * self.w)), min(self.w, x0 + w + round(0.05 * self.w))),
+            slice(
+                max(0, x0 - round(0.05 * self.w)),
+                min(self.w, x0 + w + round(0.05 * self.w)),
+            ),
         )
         self.control = self.matte * smooth((self.x - x0) / w, -0.45, 1)
         self.control[self.root :] = self.matte[self.root :]
@@ -170,6 +182,7 @@ class InkScene(Scene):
         self.harmonic = tau * (u * 2.04 - 0.26 * v)
         self.breath = tau * (0.53 * u + 0.19 * v)
         self.plain = np.arange(1 + self.h - self.root, dtype=np.float32)
+        self.billow = None
 
     def _filament(self, s, sy, sx, phase, angle):
         height = s.length
@@ -210,9 +223,10 @@ class InkScene(Scene):
             dangling = (v > 1) & (free >= split) & (free < 1.01)
             coord = np.where(dangling, free, coord)
         # Recover an individual curved centerline and width from each cross-section.
-        row = coord.clip(0, 1) * (height - 1)
-        center = np.interp(row, self.plain[:height], s.centers).astype(np.float32)
-        width = np.interp(row, self.plain[:height], s.radii).astype(np.float32)
+        profile = self.plain[: len(s.centers)]
+        row = coord.clip(0, 1) * (len(profile) - 1)
+        center = np.interp(row, profile, s.centers).astype(np.float32)
+        width = np.interp(row, profile, s.radii).astype(np.float32)
         extent = np.clip(coord, 0, 1)
         weight = smooth(extent, 0.12, 0.7)
         width = width * (1 - 0.60 * weight) + s.radius * 0.60 * weight
@@ -263,6 +277,12 @@ class InkScene(Scene):
             * force
             * (4.2 * np.cos(q) + 2.4 * np.cos(self.harmonic - angle) + 1.8 * np.sin(self.breath - 2 * angle))
         )
+        if self.billow is not None:
+            # As a ridge turns towards the viewer, the projected cloth
+            # compresses horizontally and the free edge lifts.
+            lift = self.billow * force
+            dx += self.unit * lift * (5.4 * np.sin(q - 0.62) + 3.7 * np.sin(self.breath - angle))
+            dy += self.unit * lift * (3.9 * np.cos(self.breath - angle) + 2.2 * np.sin(q + 0.43))
         sx, sy = x - dx, y - dy
         fg = remap(self.rgba, sx, sy, clear=True)
         offset = region[1].start
@@ -281,6 +301,8 @@ class InkScene(Scene):
             filament, blend = self._filament(s, sy[r], sx[r], p, angle)
             fg[r] += (filament - fg[r]) * blend[..., None] * smooth(self.strength, 0.08, 0.42)
         normal = 0.090 * np.cos(q) + 0.035 * np.cos(self.harmonic - 3 * angle)
+        if self.billow is not None:
+            normal += self.billow * (0.075 * np.sin(q + 0.61) + 0.032 * np.cos(2 * q))
         fg[:, :, :3] *= (1 + force * normal * (1 - 0.76 * smooth(self.lag, 0, 0.2)))[..., None]
         result = self.image.astype(np.float32)
         result[region] = self.plate[region] * (1 - fg[:, :, 3:]) + fg[:, :, :3]

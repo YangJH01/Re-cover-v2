@@ -1,0 +1,6 @@
+# Use a CUDA PyTorch build for the image-language and segmentation models.
+-r requirements.txt
+accelerate>=1.10,<2
+transformers>=5.27,<6
+onnxruntime>=1.22,<2
+# Optional for --low-memory only: bitsandbytes==0.51.0

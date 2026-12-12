@@ -8,6 +8,7 @@ from .inputs import (
     DEPTH_FORMAT,
     MATERIALS,
     MEAN,
+    RESPONSE_CHANNELS,
     REVISION,
     STD,
     SURFACES,
@@ -46,12 +47,15 @@ class LitePredictor:
             or meta.get("concepts", "") not in ("", ",".join(CONCEPTS))
             or meta.get("activity", "") not in ("", "flow,color,cos2,sin2")
             or meta.get("depth", "") not in ("", DEPTH_FORMAT)
+            or meta.get("response", "") not in ("", RESPONSE_CHANNELS)
+            or (meta.get("response") and not meta.get("activity"))
             or bool(meta.get("surfaces")) != bool(meta.get("concepts"))
         ):
             raise ValueError("Unexpected studio channels")
         self.with_surfaces = bool(meta.get("surfaces")) and self.with_materials
         self.with_activity = bool(meta.get("activity")) and not motion_only
         self.with_depth = bool(meta.get("depth")) and self.with_materials
+        self.with_response = bool(meta.get("response")) and self.with_activity
         self.run_options = ort.RunOptions()
         self.run_options.only_execute_path_to_fetches = True
 
@@ -66,6 +70,8 @@ class LitePredictor:
             queries.setdefault(detail, []).append("materials")
         if studio and self.with_activity:
             queries.setdefault(576, []).append("activity")
+        if studio and self.with_response:
+            queries[576].append("response")
         if studio and self.with_surfaces:
             queries[detail].extend(["surfaces", "concepts"])
         if studio and self.with_depth:
@@ -74,7 +80,7 @@ class LitePredictor:
         for budget, names in queries.items():
             values = self.session.run(names, inputs(image, budget), self.run_options)
             result.update((k, v[0]) for k, v in zip(names, values, strict=True))
-        evidence = Evidence(activity=result.get("activity"))
+        evidence = Evidence(activity=result.get("activity"), response=result.get("response"))
         if "depth" in result:
             evidence.set_depth(result["depth"][0])
         if "surfaces" in result:
