@@ -229,8 +229,10 @@ class CoverAnimator:
         studio=False,
         context=True,
         progress=None,
+        frame_progress=None,
+        web=False,
     ):
-        """Render one cover. An optional callback receives stages as they start."""
+        """Stage callbacks and optional (submitted frames, total) callbacks run on the caller thread."""
         count = round(seconds * fps)
         if count < 2 or fps < 1:
             raise ValueError("Choose a duration and frame rate giving at least two frames")
@@ -304,6 +306,10 @@ class CoverAnimator:
                 if progress:
                     progress("compose")
                 loop = build_scene(working, output, materials, text, strength, evidence)
+            if self.cinema is not None or self.student:
+                from .cinema.print_light import pin_print
+
+                pin_print(loop, self.guard)
             if working is not rgb:
                 loop.preview = rgb
                 loop.info["working_size"] = [working.shape[1], working.shape[0]]
@@ -317,7 +323,7 @@ class CoverAnimator:
         planned = perf_counter()
         if progress:
             progress("render")
-        write_loop(loop, dest, count, fps, workers=frame_workers)
+        write_loop(loop, dest, count, fps, workers=frame_workers, web=web, progress=frame_progress)
         done = perf_counter()
         if save_maps:
             maps = {"prediction": output, "detected_text": text}
@@ -411,6 +417,9 @@ def main():
     parser.add_argument("--strength", type=float, default=1)
     parser.add_argument("--motion-only", action="store_true", help="Disable the optional material model")
     parser.add_argument("--no-layers", action="store_true", help="Use a single warp without cutouts")
+    parser.add_argument(
+        "--web", action="store_true", help="Encode a smaller streaming copy in place of the master"
+    )
     parser.add_argument("--save-maps", action="store_true", help="Save control maps next to each loop")
     parser.add_argument(
         "--studio",
@@ -470,5 +479,6 @@ def main():
             strength=args.strength,
             layers=not args.no_layers,
             save_maps=args.save_maps,
+            web=args.web,
         )
         print(json.dumps(report, ensure_ascii=False), flush=True)

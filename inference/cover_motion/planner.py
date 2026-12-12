@@ -67,6 +67,33 @@ class TextGuard:
             cv2.fillPoly(mask, [box], 1)
         return mask.astype(np.float32)
 
+    def overprint(self, image):
+        """Look for spaced type and light outline fonts missed in a color thumbnail."""
+        mask = np.zeros(image.shape[:2], np.uint8)
+        # Near-white ink stays bright in all channels even over saturated paint.
+        white = np.clip((image.min(2).astype(np.float32) - 163) * (255 / 64), 0, 255).astype(np.uint8)
+        for size, pic in [
+            (960, cv2.cvtColor(image, cv2.COLOR_RGB2BGR)),
+            (640, cv2.cvtColor(255 - white, cv2.COLOR_GRAY2BGR)),
+        ]:
+            self.model.setInputSize(size, size)
+            try:
+                boxes, confidence = self.model.detect(pic)
+            finally:
+                self.model.setInputSize(480, 480)
+            if not len(boxes):
+                continue
+            for box, score in zip(boxes, confidence, strict=True):
+                _, _, w, h = cv2.boundingRect(box)
+                if score < 0.85 or w < 1.7 * h or w < image.shape[1] * 0.046 or w * h > 0.17 * mask.size:
+                    continue
+                cv2.fillPoly(mask, [box], 1)
+        # Widely tracked captions may lose the first or last character.
+        # Search an extra character width for actual ink, not a solid box.
+        u = min(mask.shape) / 640
+        pad = np.ones((2 * round(2 * u) + 1, 2 * round(20 * u) + 1), np.uint8)
+        return cv2.dilate(mask, pad)
+
 
 @dataclass
 class Plan:

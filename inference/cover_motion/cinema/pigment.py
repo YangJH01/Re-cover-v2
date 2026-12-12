@@ -154,7 +154,7 @@ class GrainScene(Scene):
             pigment = (different > 39).astype(np.uint8)
             inside = cv2.distanceTransform(pigment, cv2.DIST_L2, 5)
             zone *= smooth(inside, 2 * u, 15 * u)
-        self.lines = bool(threads)
+        self.lines = bool(threads) or (s.intent == "flow" and s.score("line") > 0.52)
         self.control = zone * (0.18 + 0.82 * focus) * (0.49 + 0.51 * weight) * (0.52 + 0.48 * s.motion)
         self.channel = focus * zone
         self.contrast = smooth(patch(size, np.sqrt(total)), 12, 86)

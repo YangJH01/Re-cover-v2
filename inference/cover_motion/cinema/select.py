@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 
 from ..studio.core import kernel
-from .objects import AnimalScene, ObjectScene, union
+from .objects import AnimalScene, FoldedWing, ObjectScene, folded_span, union
 
 # These words describe support and material, not an artist or an album.
 RIGID = frozenset(
@@ -120,6 +120,9 @@ def object_scene(s, parts, strength, fill):
         if body and free(wing[0]) and any(free(r) for r in body):
             near = cv2.dilate(wing[0].mask, kernel(10 * s.unit))
             if np.any(near & union(body)):
+                shape = wing[0].mask
+                if folded_span(union(body) & (1 - shape), shape) and s.guard[shape > 0].mean() < 0.12:
+                    return FoldedWing(s, strength, shape)
                 return group(
                     "hover",
                     bird + [r for r in wing if all(r is not b for b in bird)],
@@ -141,7 +144,7 @@ def object_scene(s, parts, strength, fill):
             return group("pendulum", [item])
 
     hand = [r for r in moving if has(r, "hand palm") and not has(r, "tree frond leaf leaves palmleaf plant")]
-    arms = find(parts, "arm forearm wrist sleeve")
+    arms = find(parts, "arm forearm wrist sleeve person body torso silhouette figure")
     attached = bool(hand and arms and np.any(cv2.dilate(union(hand), kernel(6 * s.unit)) & union(arms)))
     if hand and not attached and all(free(r) and r.action == "float" for r in hand):
         return group("suspended-object", hand)

@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 
 from ..studio.ambient import AtmosphereScene, ambient
-from ..studio.core import patch
+from ..studio.core import patch, smooth
 from ..studio.director import Signals, principal
 from ..studio.flame import FlameScene
 from ..studio.water import TideScene
@@ -21,7 +21,7 @@ from .graphics import (
     dots,
     light_source,
 )
-from .pigment import PigmentScene, grain
+from .pigment import GrainScene, PigmentScene, grain
 from .print_light import caption_margin, hard_surface
 from .rain import Shower
 from .select import animal_scene, find, object_scene
@@ -129,6 +129,46 @@ def artwork(s, regions, strength):
     return None
 
 
+def protect_burner(scene):
+    """Only heat emission can move over rows of repeated hardware."""
+    u = scene.unit
+    h, w = scene.image.shape[:2]
+    if scene.candle or scene.matte.mean() < 0.034:
+        return
+    gray = cv2.cvtColor(scene.image, cv2.COLOR_RGB2GRAY)
+    dots = cv2.HoughCircles(
+        cv2.medianBlur(gray, 3),
+        cv2.HOUGH_GRADIENT,
+        1,
+        max(4, 15 * u),
+        param1=100,
+        param2=23,
+        minRadius=max(2, round(6 * u)),
+        maxRadius=max(5, round(17 * u)),
+    )
+    if dots is None or len(dots[0]) < 9:
+        return
+    x, y, r = dots[0].T
+    inside = scene.control[y.astype(int).clip(0, h - 1), x.astype(int).clip(0, w - 1)] > 0.15
+    rows = []
+    for j in np.flatnonzero(inside):
+        near = (abs(y - y[j]) < 0.5 * r[j]) & inside
+        if np.count_nonzero(near) >= 4 and np.ptp(x[near]) > 7 * r[j]:
+            rows.append(j)
+    if len(rows) < 7 or np.ptp(y[rows]) < 2 * np.median(r[rows]):
+        return
+    # The outlines are stationary. Brightness changes and moving embers remain.
+    spread = np.zeros_like(scene.matte)
+    x0, y0 = np.minimum.reduce(dots[0][rows, :2] - r[rows, None], axis=0)
+    x1, y1 = np.maximum.reduce(dots[0][rows, :2] + r[rows, None], axis=0)
+    cv2.rectangle(spread, (round(x0), round(y0)), (round(x1), round(y1)), 1, -1)
+    distance = cv2.distanceTransform(1 - spread, cv2.DIST_L2, 5)
+    fixed = 1 - smooth(distance, 0, 30 * u)
+    scene.extra["under_glow"] = fixed
+    for roi, power, *_ in scene.plumes:
+        power *= 1 - fixed[roi]
+
+
 def direct(s, regions, strength, fill):
     scene = principal(s, strength)
     if scene is None:
@@ -144,6 +184,16 @@ def direct(s, regions, strength, fill):
         "wind-hair",
     ):
         return enrich(scene, s, regions, fill)
+    if scene.name == "rising-fire" and s.intent != "flame":
+        # A red print or bright window is not sufficient evidence for sparks.
+        if s.score("fluid", "waves") > 0.50 and s.peak("water") > 0.41 and not find(regions, "fire flame"):
+            return GrainScene(s, strength, regions)
+        if (
+            max(s.peak("building"), s.peak("window")) > 0.36
+            and s.peak("flame") < 0.24
+            and not find(regions, "candle wick fire")
+        ):
+            return RadianceScene(s, strength, "street-lights", regions)
     if (s.intent == "flame" and find(regions, "candle wick")) or (
         s.student and any(r.label == "vertical flame" for r in regions)
     ):
@@ -173,6 +223,33 @@ def direct(s, regions, strength, fill):
     lamp = light_source(s, regions, strength)
     if lamp is not None:
         return lamp
+    if scene.name in (
+        "floating-lights",
+        "forest-light",
+        "light-sweep",
+        "atmosphere",
+        "paper-motion",
+        "texture-glide",
+    ):
+        if s.intent == "flow" and s.score("line") > 0.52 and not find(regions, "face hand person"):
+            return GrainScene(s, strength, regions)
+        if (
+            s.score("light") > 0.64
+            and s.peak("light") > 0.39
+            and find(regions, "light lamp")
+            and s.peak("window") > 0.24
+        ):
+            return RadianceScene(s, strength, "street-lights", regions)
+        if s.score("circle") > 0.60 and s.score("type") > 0.55:
+            for score, cx, cy, r, count in circle_evidence(s.image):
+                if score < 1.18 or count < 4 or not 0.19 * min(s.grid) < r < 0.44 * min(s.grid):
+                    continue
+                yy, xx = np.ogrid[: s.image.shape[0], : s.image.shape[1]]
+                disk = np.hypot(yy - cy, xx - cx)
+                scene = RadianceScene(s, strength, "orbit-light", regions, origin=(cx, cy))
+                scene.guard = np.maximum(scene.guard, smooth(disk, 0.81 * r, 0.995 * r))
+                scene.control *= 1 - scene.guard
+                return scene
     surface = hard_surface(s, regions, strength, scene)
     if surface is not None:
         return surface
@@ -327,6 +404,8 @@ def compose(
     s.student = bool(advice and advice.get("source") == "student" and evidence.actors)
     s.intent = advice["motion"] if advice else ""
     scene = direct(s, regions, strength, fill)
+    if isinstance(scene, FlameScene):
+        protect_burner(scene)
     if advice:
         scene.info["advice"] = advice
     if scene.name in (

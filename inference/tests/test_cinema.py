@@ -28,15 +28,15 @@ from inference.cover_motion.cinema.grounding import (
     suggestions,
 )
 from inference.cover_motion.cinema.matting import Inpaint, matte, narrow_part
-from inference.cover_motion.cinema.objects import over
-from inference.cover_motion.cinema.print_light import caption_margin, hard_surface
+from inference.cover_motion.cinema.objects import folded_span, over
+from inference.cover_motion.cinema.print_light import border, caption_margin, hard_surface, regular_dots
 from inference.cover_motion.cinema.roles import DETAILS, ROLES
 from inference.cover_motion.cinema.select import animal_scene, object_scene
 from inference.cover_motion.cinema.shore import crest_angle
 from inference.cover_motion.cinema.silhouette import SilhouetteScene, StreamerScene
 from inference.cover_motion.cinema.student import component_at, motion_hint, proposal_regions, wing_surface
 from inference.cover_motion.cinema.vision import CHOICES, agreement
-from inference.cover_motion.cinema.weather import envelopes
+from inference.cover_motion.cinema.weather import WeatherScene, envelopes
 from inference.cover_motion.evidence import Evidence
 from inference.cover_motion.studio.water import TideScene
 from inference.tests.test_studio import blank
@@ -475,3 +475,110 @@ class LayerTests(unittest.TestCase):
         self.assertTrue(np.all(fixed[pier > 0] == 1))
         self.assertTrue(np.all(free[pier > 0] == 0))
         self.assertTrue(np.all(free[:8] == 1))
+
+    def test_a_resting_wing_must_leave_the_outer_silhouette_intact(self):
+        rgb = np.zeros((180, 240, 3), np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        bird = np.zeros_like(text, np.uint8)
+        bird[24:160, 50:170] = 1
+        wing = np.zeros_like(bird)
+        wing[44:152, 50:105] = 1
+        rgb[bird > 0] = (190, 180, 162)
+        rgb[51:151:8, 52:104] = 63
+        s = Direction(rgb, pred, fields, text, Evidence())
+        parts = [
+            Region(Suggestion("bird", (0.2, 0.13, 0.71, 0.89), "float"), bird, 0.93),
+            Region(Suggestion("wing", (0.2, 0.24, 0.45, 0.85), "flutter"), wing, 0.93),
+        ]
+        scene = object_scene(s, parts, 1, Inpaint())
+        self.assertEqual(scene.name, "folded-wing")
+        a, b = scene.frame(0), scene.frame(0.15)
+        np.testing.assert_array_equal(a, scene.frame(1))
+        for frame in (a, b):
+            np.testing.assert_array_equal(frame[wing == 0], rgb[wing == 0])
+            self.assertGreater(frame[bird > 0].min(), 35)
+        self.assertTrue(np.any(a[wing > 0] != b[wing > 0]))
+
+    def test_short_wing_reserves_a_hinge(self):
+        body = np.zeros((128, 144), np.uint8)
+        body[54:99, 10:41] = 1
+        wing = np.zeros_like(body)
+        wing[58:86, 41:133] = 1
+        self.assertFalse(folded_span(body, wing))
+
+    def test_an_inset_with_a_dark_outer_sleeve_preserves_the_mat(self):
+        rgb = np.full((150, 160, 3), 41, np.uint8)
+        rgb[6:-6, 6:-6] = 248
+        rgb[34:-24, 28:-28] = (60, 103, 156)
+        mask = border(rgb)
+        self.assertEqual(cv2.boundingRect(mask), (28, 34, 104, 92))
+        self.assertIsNone(border(np.full_like(rgb, 240)))
+
+    def test_repeating_printed_dots_are_distinct_from_random_highlights(self):
+        image = np.zeros((240, 280, 3), np.uint8)
+        for y in range(32, 199, 40):
+            for x in range(64, 229, 48):
+                cv2.circle(image, (x, y), 3, (235, 235, 235), -1)
+        cv2.circle(image, (17, 22), 3, (255, 255, 255), -1)
+        mask = regular_dots(image, 0.4)
+        self.assertEqual(mask[32, 64], 1)
+        self.assertEqual(mask[22, 17], 0)
+        self.assertFalse(regular_dots(image[:75], 0.4).any())
+
+    def test_cloud_advection_cannot_copy_a_dark_foreground_across_the_sky(self):
+        rgb = np.full((180, 240, 3), 186, np.uint8)
+        rgb[:, 113:125] = 12
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["sky"][:] = 1
+        fields["cloud"] = np.ones_like(fields["sky"])
+        sky = Direction(rgb, pred, fields, text, Evidence())
+        scene = WeatherScene(sky, 2, [], "canopy")
+        self.assertIsNotNone(scene.drift)
+        for t in (0.12, 0.25, 0.63):
+            frame = scene.frame(t)
+            self.assertGreater(frame[:, :112].min(), 115)
+            self.assertGreater(frame[:, 126:].min(), 115)
+
+    def test_hand_touching_a_silhouette_is_not_free(self):
+        rgb = np.full((200, 200, 3), 88, np.uint8)
+        pred, text, fields = blank(200, 200)
+        forearm = np.zeros_like(text, np.uint8)
+        palm = forearm.copy()
+        forearm[112:, 80:100] = 1
+        palm[91:112, 78:100] = 1
+        hand = Region(Suggestion("hand", (0.39, 0.45, 0.5, 0.56), "float"), palm, 0.95)
+        figure = Region(Suggestion("silhouette", (0.4, 0.56, 0.5, 1), "breathe"), forearm, 0.9)
+        s = Direction(rgb, pred, fields, text, Evidence())
+        self.assertIsNone(object_scene(s, [hand, figure], 1, Inpaint()))
+
+    def test_streaming_copy_counts_only_frames_sent_and_keeps_old_clip_on_cancel(self):
+        from inference.cover_motion.render import write_loop
+
+        rgb = np.full((112, 144, 3), [52, 108, 161], np.uint8)
+        pred, text, fields = blank(112, 144)
+        mask = np.zeros_like(text, np.uint8)
+        mask[25:49, 58:81] = 1
+        rgb[mask > 0] = 217
+        scene = object_scene(
+            Direction(rgb, pred, fields, text, Evidence()),
+            [Region(Suggestion("balloon", (0.40, 0.22, 0.56, 0.44), "float"), mask, 0.92)],
+            1,
+            Inpaint(),
+        )
+        observed = []
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "cover.mp4"
+            write_loop(
+                scene, video, 10, 5, workers=2, web=True, progress=lambda done, n: observed.append((done, n))
+            )
+            self.assertEqual(observed, [(i, 10) for i in range(1, 11)])
+            original = video.read_bytes()
+
+            def cancel(done, n):
+                if done == 4:
+                    raise InterruptedError
+
+            with self.assertRaises(InterruptedError):
+                write_loop(scene, video, 10, 5, web=True, progress=cancel)
+            self.assertEqual(video.read_bytes(), original)
+            self.assertEqual(list(Path(tmp).iterdir()), [video])

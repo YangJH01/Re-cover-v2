@@ -43,6 +43,54 @@ def over(bg, rgba):
     return bg * (1 - rgba[..., 3:]) + rgba[:, :, :3]
 
 
+def folded_span(body, wing):
+    """A narrow hinge has a short contact line relative to the span of the wing."""
+    if not body.any() or not wing.any():
+        return False
+    y, x = np.nonzero(wing)
+    depth = cv2.distanceTransform(1 - body, cv2.DIST_L2, 5)[y, x]
+    edge = depth <= max(1.4, float(np.percentile(depth, 5)))
+    r = np.hypot(x - np.median(x[edge]), y - np.median(y[edge]))
+    return np.percentile(r[edge], 90) > 0.44 * max(1, r.max())
+
+
+class FoldedWing(Scene):
+    """Bend the feather field inside its outline. No body pixels are available underneath."""
+
+    def __init__(self, s, strength, wing):
+        super().__init__(s.image, strength, "folded-wing", s.guard)
+        x, y, w, h = cv2.boundingRect(wing)
+        self.bounds = (slice(y, y + h), slice(x, x + w))
+        area = wing[self.bounds]
+        depth = cv2.distanceTransform(np.pad(area, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+        pts = cv2.findNonZero(area)
+        ax, ay, x0, y0 = cv2.fitLine(pts, cv2.DIST_L2, 0, 0.01, 0.01).ravel()
+        if ay < 0:
+            ax, ay = -ax, -ay
+        self.axis = (ax, ay)
+        self.xx, self.yy = self.x[self.bounds], self.y[self.bounds]
+        position = ax * (self.xx - x - x0) + ay * (self.yy - y - y0)
+        span = np.ptp(position[area > 0])
+        self.reach = (position - position[area > 0].min()) / max(1.0, span)
+        support = smooth(depth, 0.0, max(2.0, 13 * self.unit))
+        self.bend = support * np.minimum(0.19 * depth, 0.034 * span)
+        self.bend *= 0.48 + 0.52 * self.reach
+        self.control[self.bounds] = self.bend / max(1.0, self.bend.max())
+        self.extra["flight_surface"] = self.control
+        self.info = {"parts": ["bird", "wing"], "attachment": "broad"}
+
+    def draw(self, p, a):
+        ax, ay = self.axis
+        along = 2 * a - 1.9 * self.reach
+        sweep = self.strength * self.bend * (np.sin(along) + 0.24 * np.cos(3 * a - 3.8 * self.reach))
+        lift = self.strength * self.bend * 0.34 * np.cos(along)
+        result = self.image.astype(np.float32)
+        feather = remap(result, self.xx + ay * sweep - ax * lift, self.yy - ax * sweep - ay * lift)
+        shade = 0.095 * self.strength * self.control[self.bounds] * np.cos(along + 0.2)
+        result[self.bounds] = feather * (1 + shade[..., None])
+        return result
+
+
 class ObjectScene(Scene):
     def __init__(self, s, strength, kind, parts, fill, *, wing=None):
         super().__init__(s.image, strength, kind, s.guard)

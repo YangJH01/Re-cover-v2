@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 from ..planner import blur
+from ..studio.ambient import print_strokes
 from ..studio.core import Scene, kernel, patch, remap, smooth
 from .objects import union
 from .select import find, has
@@ -499,6 +500,7 @@ class RadianceScene(Scene):
             paint = union(targets)
             self.control *= 0.58 + 0.42 * blur(paint.astype(np.float32), max(1, 4 * u))
         if kind == "street-lights":
+            self.guard = print_strokes(s)
             self.control *= 0.51 + 0.49 * s.color
             self.control *= 1 - 0.86 * smooth(s.field("face"), 0.25, 0.54)
         elif kind == "orbit-light":

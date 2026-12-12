@@ -7,7 +7,7 @@ import numpy as np
 
 from ..planner import blur
 from ..studio.ambient import print_strokes
-from ..studio.core import Scene, smooth
+from ..studio.core import Scene, kernel, smooth
 from .select import find, has
 
 
@@ -132,3 +132,74 @@ def caption_margin(s):
                 out[:end] = 1
                 break
     return result
+
+
+def regular_dots(image, u):
+    """Protect a printed point grid only where rows and columns intersect."""
+    white = np.uint8(image.min(2) > 220)
+    _, ids, stats, centers = cv2.connectedComponentsWithStats(white)
+    _, _, w, h, size = stats.T
+    dots = (h > 4 * u) & (h < 22 * u) & (w > 0.7 * h) & (w < 1.4 * h) & (size > 0.52 * w * h)
+    dots[0] = False
+    if dots.sum() < 9:
+        return np.zeros_like(white)
+    window = np.ones(max(1, round(u * 2)) * 2 + 1, np.int32)
+    for axis in (0, 1):
+        idx = np.rint(centers[:, axis]).astype(np.int32)
+        count = np.bincount(idx[dots], minlength=image.shape[1 - axis])
+        dots &= np.convolve(count, window, "same")[idx] >= 3
+    if dots.sum() < 9:
+        return np.zeros_like(white)
+    return np.uint8(dots[ids])
+
+
+def border(image):
+    """Find a light paper mat around an inset, allowing a separate dark outer sleeve."""
+    h, w = image.shape[:2]
+    paper = image.min(2) > 223
+    if paper.mean() < 0.16:
+        return None
+    x = np.flatnonzero(paper.mean(0) < 0.41)
+    y = np.flatnonzero(paper.mean(1) < 0.41)
+    x = x[(x > 0.09 * w) & (x < 0.91 * w)]
+    y = y[(y > 0.09 * h) & (y < 0.91 * h)]
+    if not x.size or not y.size or np.ptp(x) < 0.32 * w or np.ptp(y) < 0.32 * h:
+        return None
+    view = np.zeros_like(paper, np.uint8)
+    view[y[0] : y[-1] + 1, x[0] : x[-1] + 1] = 1
+    edge = max(2, round(0.026 * min(w, h)))
+    ring = cv2.dilate(view, kernel(edge)) - view
+    if paper[ring > 0].mean() < 0.83 or paper[view > 0].mean() > 0.29:
+        return None
+    return view
+
+
+def pin_print(scene, detector):
+    """Keep the type used for compositing independent of motion classification."""
+    u = scene.unit
+    image = scene.image
+    if scene.name == "paper-motion":
+        view = border(image)
+        if view is not None:
+            depth = cv2.distanceTransform(view, cv2.DIST_L2, 5)
+            taper = smooth(depth, 2 * u, 27 * u)
+            scene.guard = np.maximum(scene.guard, 1 - taper)
+            scene.control *= taper
+    if scene.name not in ("shore", "tide", "rain-shore", "paper-motion", "canopy", "stem", "moving-mist"):
+        return
+    label = detector.overprint(image) if detector else np.zeros(image.shape[:2], np.uint8)
+    if scene.name in ("shore", "tide", "rain-shore"):
+        label = np.maximum(label, regular_dots(image, u))
+    if not label.any():
+        return
+    light = image.min(2)
+    line = cv2.morphologyEx(light, cv2.MORPH_TOPHAT, kernel(max(2, 6 * u)))
+    ink = label & np.uint8((light > 170) & (line > 49))
+    if not ink.any():
+        return
+    distance = cv2.distanceTransform(1 - ink, cv2.DIST_L2, 5)
+    protect = 1 - smooth(distance, 2.2 * u, 10 * u)
+    scene.guard = np.maximum(scene.guard, protect)
+    scene.extra["overprint"] = protect
+    if scene.name in ("shore", "tide", "rain-shore") and hasattr(scene, "amp"):
+        scene.amp *= smooth(distance, 1.5 * u, 18 * u)

@@ -148,6 +148,15 @@ class WeatherScene(Scene):
         self.illuminate = air * (1 - fixed) * (1 - self.guard) * (1 - 0.85 * self.canopy)
         persistence = s.persistence
         drift = self.clouds * strength * u * (46 + 74 * persistence)
+        # Cross-fading two moving samples can duplicate an opaque silhouette even
+        # when its own velocity is zero. Keep the whole sampling path in the sky.
+        contrast = cv2.morphologyEx(
+            cv2.cvtColor(self.image, cv2.COLOR_RGB2GRAY), cv2.MORPH_GRADIENT, kernel(max(1, 2 * u))
+        )
+        occupied = (fixed > 0.12) | (self.canopy > 0.28) | (s.guard > 0.1) | (contrast > 72)
+        clearance = cv2.distanceTransform(np.uint8(~occupied), cv2.DIST_L2, 5)
+        # Each phase reaches half a displacement. Reserve an interpolation margin.
+        drift = np.minimum(drift, 1.44 * np.maximum(clearance - 1, 0))
         self.info = {"directional_mean": round(float(persistence.mean()), 4)}
         self.drift = FlowField(drift, drift * -0.095) if self.clouds.mean() > 0.017 else None
         self.half = (max(12, self.w // 3), max(12, self.h // 3))
