@@ -420,6 +420,9 @@ def main():
     parser.add_argument(
         "--web", action="store_true", help="Encode a smaller streaming copy in place of the master"
     )
+    parser.add_argument(
+        "--progress", action="store_true", help="Emit JSON lines with stages and submitted frame counts"
+    )
     parser.add_argument("--save-maps", action="store_true", help="Save control maps next to each loop")
     parser.add_argument(
         "--studio",
@@ -466,6 +469,14 @@ def main():
         student=args.student,
     )
     print(json.dumps({"load_s": perf_counter() - start}), flush=True)
+
+    def stage(name):
+        print(json.dumps({"stage": name}), flush=True)
+
+    def submitted(done, total):
+        if done == total or done % max(1, total // 24) == 0:
+            print(json.dumps({"submitted": done, "total": total}), flush=True)
+
     for path in args.images:
         report = animator.animate(
             path,
@@ -480,5 +491,7 @@ def main():
             layers=not args.no_layers,
             save_maps=args.save_maps,
             web=args.web,
+            progress=stage if args.progress else None,
+            frame_progress=submitted if args.progress else None,
         )
         print(json.dumps(report, ensure_ascii=False), flush=True)
