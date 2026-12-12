@@ -1,0 +1,9 @@
+# Tested with Python 3.11. Use a PyTorch build appropriate for the machine.
+torch>=2.6
+torchvision>=0.21
+transformers>=4.49,<6
+safetensors>=0.6
+numpy>=1.26
+pillow>=10.4
+opencv-python>=4.10
+imageio[ffmpeg]>=2.36

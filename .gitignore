@@ -38,3 +38,11 @@ live2d/data/**/*.mp4
 Thumbs.db
 .vscode/
 .idea/
+
+# Private model data, training runs, local checkpoints and generated loops
+.venv/
+outputs/
+data/corpus/
+data/appearance/
+*.safetensors
+*.onnx
