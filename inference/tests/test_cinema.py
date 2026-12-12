@@ -18,7 +18,14 @@ from inference.cover_motion.cinema.actor import (
     save_details,
 )
 from inference.cover_motion.cinema.choice import ChoiceHead, load_choice, save_choice
-from inference.cover_motion.cinema.director import Direction, artwork, compose, direct, framed_fabric
+from inference.cover_motion.cinema.director import (
+    Direction,
+    artwork,
+    compose,
+    direct,
+    framed_fabric,
+    prefer_supported,
+)
 from inference.cover_motion.cinema.featured import dripping_paint, enrich
 from inference.cover_motion.cinema.garment import garment
 from inference.cover_motion.cinema.graphics import (
@@ -34,6 +41,12 @@ from inference.cover_motion.cinema.grounding import (
     select_mask,
     suggestions,
 )
+from inference.cover_motion.cinema.intent import (
+    OUTPUTS,
+    SIZE,
+    IntentHead,
+    preferred_family,
+)
 from inference.cover_motion.cinema.matting import Inpaint, matte, narrow_part
 from inference.cover_motion.cinema.objects import folded_span, over
 from inference.cover_motion.cinema.pigment import striped
@@ -48,7 +61,11 @@ from inference.cover_motion.cinema.print_light import (
 from inference.cover_motion.cinema.roles import DETAILS, ROLES
 from inference.cover_motion.cinema.select import animal_scene, object_scene
 from inference.cover_motion.cinema.shore import ShoreScene, crest_angle, painted_tide
-from inference.cover_motion.cinema.silhouette import SilhouetteScene, StreamerScene, silhouettes
+from inference.cover_motion.cinema.silhouette import (
+    SilhouetteScene,
+    StreamerScene,
+    silhouettes,
+)
 from inference.cover_motion.cinema.student import (
     appendage_parts,
     component_at,
@@ -63,6 +80,7 @@ from inference.cover_motion.cinema.student import (
 from inference.cover_motion.cinema.vision import CHOICES, agreement
 from inference.cover_motion.cinema.weather import WeatherScene, envelopes, sky_glow
 from inference.cover_motion.evidence import Evidence
+from inference.cover_motion.inputs import CONCEPTS, SURFACES
 from inference.cover_motion.studio.buoyancy import BuoyancyScene
 from inference.cover_motion.studio.painting import QuillScene, speckle_mask
 from inference.cover_motion.studio.shapes import OrbitScene
@@ -224,6 +242,70 @@ class RegionTests(unittest.TestCase):
 
 
 class LayerTests(unittest.TestCase):
+    def test_intent_head_scores_are_independent_and_abstain_when_uncertain(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "intent-v1.npy"
+            weights = np.zeros((SIZE + 1, len(OUTPUTS)), np.float32)
+            weights[-1] = -2
+            # Only a strong leaf peak can activate the foliage output.
+            weights[len(CHOICES) + ROLES.index("leaf"), OUTPUTS.index("foliage")] = 4
+            np.save(path, weights)
+            head = IntentHead(path)
+            blank_field = np.zeros((3, 4), np.float32)
+            e = Evidence(
+                actors={k: blank_field.copy() for k in ROLES},
+                details={k: blank_field for k in DETAILS},
+                surfaces={k: blank_field for k in SURFACES},
+                concepts={k: -8.0 for k in CONCEPTS},
+                choices=np.full(len(CHOICES), 1 / len(CHOICES), np.float32),
+            )
+            self.assertEqual(preferred_family(e, "air"), "air")
+            e.intent = head(e)
+            before = e.intent.copy()
+            self.assertEqual(preferred_family(e, "air"), "")
+            e.actors["leaf"][0:2] = 1
+            e.intent = head(e)
+            self.assertEqual(preferred_family(e, "air"), "foliage")
+            self.assertEqual(e.intent["air"], before["air"])
+            self.assertGreater(e.intent["foliage"], 0.8)
+            weights[-1, 0] = np.nan
+            np.save(path, weights)
+            with self.assertRaisesRegex(ValueError, "finite"):
+                IntentHead(path)
+            np.save(path, weights[:-1])
+            with self.assertRaisesRegex(ValueError, "Student intent"):
+                IntentHead(path)
+
+    def test_almost_uniform_pigment_can_catch_light_without_a_printed_rectangle(self):
+        rgb = np.full((226, 226, 3), 57, np.uint8)
+        cv2.circle(rgb, (113, 113), 75, (82, 82, 82), -1)
+        pred, text, fields = blank(*rgb.shape[:2])
+        text[102:121, 109:116] = 1
+        scene = RadianceScene(Direction(rgb, pred, fields, text, Evidence()), 1, "ink-light", [])
+        self.assertTrue(scene.info["relative_ink"])
+        span = np.ptp([scene.frame(i / 6) for i in range(6)], axis=0)
+        self.assertGreater(span[55:84, 81:151].mean(), 8)
+        self.assertEqual(span[105:116, 110:114].max(), 0)
+        self.assertEqual(span[:8].max(), 0)
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_intent_must_have_local_support_to_replace_a_generic_effect(self):
+        rgb = np.full((120, 185, 3), 110, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        e = Evidence(
+            actors={name: np.zeros((16, 24), np.float32) for name in ROLES},
+            intent={name: float(name == "foliage") for name in OUTPUTS},
+        )
+        s = Direction(rgb, pred, fields, text, e)
+        scene = RadianceScene(s, 1, "street-lights", [])
+        self.assertIs(prefer_supported(scene, s, [], 1, e), scene)
+        e.actors["leaf"][:10] = 0.88
+        part = proposal("leaf", "sway", np.uint8(np.indices(text.shape)[0] < 65), 0.89)
+        new = prefer_supported(scene, s, [part], 1, e)
+        self.assertEqual(new.name, "canopy")
+        self.assertGreater(new.canopy[:50].mean(), new.canopy[-20:].mean())
+        np.testing.assert_array_equal(new.frame(0), new.frame(1))
+
     def test_snow_hypothesis_yields_to_a_lake_only_with_material_support(self):
         rgb = np.full((156, 225, 3), (95, 112, 140), np.uint8)
         rgb[106:136:4] = (151, 170, 185)

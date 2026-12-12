@@ -197,10 +197,19 @@ def structural_edges(gray, u):
 class WeatherScene(Scene):
     """Large air masses travel past the horizon; anchored foliage bends in gusts."""
 
-    def __init__(self, s, strength, regions, kind, *, preserve_lines=False):
+    def __init__(self, s, strength, regions, kind, *, preserve_lines=False, confidence=None):
         super().__init__(s.image, strength, kind, print_strokes(s))
         u = self.unit
         fixed, free = envelopes(s, regions)
+        if confidence:
+            # General foliage masks often include the trunk. Let stiff
+            # foreground patches constrain both wind and distant clouds.
+            support = np.minimum(confidence["hard"], confidence["fixed"])
+            support *= 1 - smooth(confidence["sway"], 0.32, 0.78)
+            solid = smooth(patch((self.w, self.h), support), 0.25, 0.60)
+            fixed = np.maximum(fixed, solid)
+            self.guard = np.maximum(self.guard, solid)
+            free *= 1 - solid
         # A thin overprint can sit directly on top of sky or foliage.
         # Limit the sampling field as well as protecting the final pixels.
         rules = print_rules(s.image, u)
@@ -227,6 +236,17 @@ class WeatherScene(Scene):
         shapes = [r for r in shapes if r.mask.mean() < 0.58 and not has(r, "trunk")]
         if shapes:
             canopy = np.maximum(canopy, blur(union(shapes).astype(np.float32), max(1, 4 * u)))
+        if confidence:
+            # Fine leaves and grass occupy small patches. The original motion
+            # response sets how much of the connected shape bends.
+            hinted = np.maximum.reduce([confidence[name] for name in ("tree", "leaf", "flower")])
+            level = patch((self.w, self.h), hinted)
+            sway = patch((self.w, self.h), confidence["sway"])
+            if kind == "canopy":
+                canopy = np.maximum(canopy, smooth(level, 0.36, 0.79))
+                canopy *= 0.40 + 0.60 * np.maximum(smooth(level, 0.22, 0.68), smooth(sway, 0.20, 0.60))
+            else:
+                canopy *= 0.21
         hard = signal(s, "mountain", 0.26, 0.61)
         clouds = find(regions, "cloud clouds mist haze fog smoke")
         air = sky * (0.34 + 0.66 * signal(s, "cloud", 0.08, 0.43))

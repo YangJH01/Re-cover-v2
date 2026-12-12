@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 import uuid
@@ -52,6 +53,7 @@ class JobRecord:
     image_filename: str | None
     created_at: str
     updated_at: str
+    guide: str | None = None
 
     def to_status(self, queue_position: int, estimated_wait_sec: int) -> RenderStatusResponse:
         return RenderStatusResponse(
@@ -113,7 +115,23 @@ class RenderQueueService:
                 self.storage.write_job(job_id, asdict(record))
             self.jobs[job_id] = record
 
-    async def create_job(self, req: RenderCreateRequest, upload: bytes | None = None) -> RenderCreateResponse:
+    async def create_job(
+        self,
+        req: RenderCreateRequest,
+        upload: bytes | None = None,
+        guide: str | None = None,
+    ) -> RenderCreateResponse:
+        preset = self.settings.render_preset
+        if guide is not None:
+            if not self.settings.motion_model or upload is None:
+                raise ValueError("직접 고른 표지에만 영역을 지정할 수 있어요.")
+            from inference.cover_motion.controls import Guide
+
+            try:
+                guide = Guide.parse(guide).encode()
+            except ValueError as exc:
+                raise ValueError("영역 설정을 확인해 주세요. 선을 줄이거나 다시 그려 주세요.") from exc
+            preset += ":guide-v1:" + hashlib.sha256(guide.encode("ascii")).hexdigest()
         if upload is None:
             data, ext = await self.storage.download_album_art(req.album_art_url)
         else:
@@ -124,7 +142,7 @@ class RenderQueueService:
             async with self.decode_slots:
                 data = await asyncio.to_thread(normalize_cover, data)
             ext = ".png"
-        key = self.storage.compute_cache_key(data, self.version, self.settings.render_preset)
+        key = self.storage.compute_cache_key(data, self.version, preset)
         candidates = [key]
         if req.album_id and self.settings.motion_model is None:
             legacy = self.storage.compute_album_identity_cache_key(
@@ -171,6 +189,7 @@ class RenderQueueService:
                 error={"code": None, "message": None},
                 cache_key=key,
                 image_filename=source,
+                guide=guide,
                 created_at=now,
                 updated_at=now,
             )
@@ -340,6 +359,7 @@ class RenderQueueService:
                     render_dir=render_dir,
                     phase_callback=partial(self._update_phase, job_id),
                     sampling_progress_callback=partial(self._update_sampling_progress, job_id),
+                    **({"guide": job.guide} if job.guide is not None else {}),
                 )
 
                 self.storage.write_meta(
@@ -352,6 +372,7 @@ class RenderQueueService:
                         "elapsed_sec": round(time.monotonic() - start_ts, 2),
                         "workflow_version": self.version,
                         "render_preset": self.settings.render_preset,
+                        **({"guide": job.guide} if job.guide is not None else {}),
                         "created_at": self._now(),
                     },
                 )

@@ -62,7 +62,7 @@ class MotionService:
         files = [root / "motion_field.py", *sorted((root / "cover_motion").rglob("*.py")), Path(__file__)]
         files.extend(
             self.model / name
-            for name in ("motion.onnx", "ppocr.onnx", "scene.onnx")
+            for name in ("motion.onnx", "ppocr.onnx", "scene.onnx", "intent-v1.npy")
             if (self.model / name).is_file()
         )
         digest = hashlib.sha256()
@@ -79,6 +79,7 @@ class MotionService:
         render_dir: Path,
         phase_callback: Callable[[str], Awaitable[None]],
         sampling_progress_callback: Callable[[float], Awaitable[None]],
+        guide: str | None = None,
     ) -> tuple[Path, Path]:
         source = self.settings.inputs_dir / image_filename
         video, thumb = render_dir / "video.mp4", render_dir / "thumb.jpg"
@@ -98,6 +99,7 @@ class MotionService:
                 "--model",
                 str(self.model),
                 "--student",
+                *(["--guide", guide] if guide is not None else []),
                 "--out",
                 str(staging),
                 "--web",

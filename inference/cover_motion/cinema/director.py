@@ -26,13 +26,15 @@ from .graphics import (
     moonlight,
     starlight,
 )
+from .intent import preferred_family
+from .objects import FoldedWing
 from .pigment import GrainScene, PigmentScene, grain, striped
 from .print_light import ReliefLight, Sheen, border, caption_margin, faint_sweep, hard_surface, inset_window
 from .rain import Shower
 from .select import animal_scene, find, object_scene
 from .shore import painted_tide, shore
 from .silhouette import StreamerScene, silhouettes
-from .weather import WeatherScene, sky_glow
+from .weather import WeatherScene, print_rules, sky_glow
 
 
 class Direction(Signals):
@@ -536,6 +538,79 @@ def direct(s, regions, strength, fill):
     return scene
 
 
+def prefer_supported(scene, s, regions, strength, evidence):
+    """Reconsider a generic effect when a motion and its location agree."""
+    family = preferred_family(evidence, s.intent)
+    fallback = scene.name in (
+        "light-sweep",
+        "ink-light",
+        "ink-sweep",
+        "sheen",
+        "texture-glide",
+        "paper-motion",
+        "atmosphere",
+        "street-lights",
+        "interior-light",
+        "snowfall",
+        "medallions",
+        "floating-lights",
+    )
+    if family in ("foliage", "air") and (fallback or scene.name in ("moving-mist", "canopy", "shore")):
+        if scene.name == "shore" and scene.water.mean() > 0.06:
+            return scene
+        # Do not turn a photograph of falling snow into a wind-only scene.
+        if scene.name == "snowfall" and s.intent == "snow":
+            return scene
+        foliage = find(regions, "tree leaf foliage flower grass")
+        clouds = find(regions, "sky cloud smoke mist")
+        plants = max(float(evidence.actors[k].max()) for k in ("tree", "leaf", "flower"))
+        if family == "foliage" and plants >= 0.68 and (foliage or s.peak("foliage") >= 0.38):
+            return WeatherScene(s, strength, regions, "canopy", confidence=evidence.actors)
+        if (
+            family == "air"
+            and scene.name != "canopy"
+            and ((clouds and s.peak("sky") >= 0.38) or (s.peak("cloud") > 0.40 and s.peak("sky") > 0.54))
+        ):
+            return WeatherScene(s, strength, regions, "moving-mist", confidence=evidence.actors)
+        if scene.name == "snowfall" and foliage and plants >= 0.75:
+            return WeatherScene(s, strength, regions, "canopy", confidence=evidence.actors)
+    if family == "water" and fallback and find(regions, "water") and s.peak("water") > 0.52:
+        water = shore(s, regions, strength)
+        if water is not None:
+            return water
+    if (
+        family == "flow"
+        and fallback
+        and s.score("abstract", "fluid") > 0.4
+        and evidence.actors["flow"].max() > 0.55
+        and s.guard.mean() < 0.4
+    ):
+        pigment = PigmentScene(s, strength, regions, "color-bloom")
+        pigment.power *= 0.55
+        return pigment
+    if family == "subject" and (fallback or scene.name in ("grounded", "suspended")):
+        wing = evidence.details.get("wing")
+        if (
+            wing is not None
+            and wing.max() > 6.5
+            and evidence.actors["animal"].max() > 0.72
+            and s.score("animal", "feather") > 0.44
+        ):
+            score = patch(s.grid, wing)
+            mask = biggest(score > 0.54 * wing.max())
+            if 0.03 < mask.mean() < 0.38:
+                # Carry the edge of a lightly outlined wing with its interior.
+                # The printed frame and the attachment on the body stay fixed.
+                roi = cv2.dilate(mask, kernel(max(1, 16 * s.unit)))
+                bars = np.maximum(print_rules(s.image, s.unit), print_rules(255 - s.image, s.unit))
+                face = patch(s.grid, evidence.actors["face"])
+                roi[(bars > 0) | (s.guard > 0.08) | (face > 0.52)] = 0
+                field = biggest(roi > 0)
+                if np.count_nonzero(mask & field) > 0.65 * int(mask.sum()):
+                    return FoldedWing(s, strength, field)
+    return scene
+
+
 def compose(
     image,
     prediction,
@@ -554,10 +629,22 @@ def compose(
     s.student = bool(advice and advice.get("source") == "student" and evidence.actors)
     s.intent = advice["motion"] if advice else ""
     scene = direct(s, regions, strength, fill)
-    if s.student and scene.name in ("light-sweep", "rising-smoke", "shore", "floating-lights"):
+    if s.student:
+        initial = scene.name
+        scene = prefer_supported(scene, s, regions, strength, evidence)
+    if s.student and scene.name in (
+        "light-sweep",
+        "rising-smoke",
+        "shore",
+        "floating-lights",
+        "street-lights",
+    ):
         sky = starlight(s, strength, regions)
         if sky is not None:
             scene = sky
+            scene.guard = np.maximum(
+                scene.guard, cv2.dilate(print_rules(image, s.unit), kernel(max(1, s.unit)))
+            )
     if isinstance(scene, FlameScene):
         protect_burner(scene)
     if scene.name in (
@@ -572,6 +659,14 @@ def compose(
         scene.guard = np.maximum(scene.guard, np.clip((image.min(2).astype(np.float32) - 195) / 49, 0, 1))
         if s.student and isinstance(scene, AtmosphereScene) and faint_sweep(scene):
             scene = ReliefLight(s, strength)
+    if s.student:
+        if evidence.points is not None:
+            from .guidance import guided
+
+            scene = guided(scene, s, evidence, strength)
+        scene.info["initial"] = initial
+        if evidence.intent:
+            scene.info["intent"] = {k: round(v, 4) for k, v in evidence.intent.items()}
     if advice:
         scene.info["advice"] = advice
     if scene.name == "orbit-light":

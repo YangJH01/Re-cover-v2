@@ -10,9 +10,32 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..inputs import REVISION
-from .roles import DETAILS, ROLES
+from .roles import DETAILS, POINTS, ROLES
 
 FORMAT = "cover-actors-v1"
+
+
+class PointHead(nn.Module):
+    """Predict the desired action at each location using local and whole-cover features."""
+
+    channels = 768
+
+    def __init__(self, path):
+        super().__init__()
+        weights = np.load(path, allow_pickle=False)
+        if (
+            not isinstance(weights, np.ndarray)
+            or weights.shape != (2 * self.channels + 1, len(POINTS))
+            or weights.dtype != np.float32
+            or not np.isfinite(weights).all()
+        ):
+            raise ValueError("Expected FP32 point coefficients [1537, 9]")
+        self.register_buffer("weights", torch.from_numpy(weights))
+
+    def forward(self, patches):
+        local = patches @ self.weights[: self.channels]
+        context = patches.mean(1, keepdim=True) @ self.weights[self.channels : -1]
+        return local + context + self.weights[-1]
 
 
 class ActorHead(nn.Module):

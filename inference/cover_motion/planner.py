@@ -67,6 +67,28 @@ class TextGuard:
             cv2.fillPoly(mask, [box], 1)
         return mask.astype(np.float32)
 
+    def oblique(self, image):
+        """Recover high-confidence diagonal text before a large pigment deformation."""
+        h, w = image.shape[:2]
+        bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        mask = np.zeros((h, w), np.uint8)
+        for angle in (35, -35):
+            # Fit every corner into a square. A clipped stroke is easy to
+            # mistake for a complete word at a different orientation.
+            size = max(h, w)
+            transform = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 0.75)
+            transform[:, 2] += [(size - w) / 2, (size - h) / 2]
+            rotated = cv2.warpAffine(bgr, transform, (size, size), borderMode=cv2.BORDER_REPLICATE)
+            boxes, scores = self.model.detect(rotated)
+            inverse = cv2.invertAffineTransform(transform)
+            for box, score in zip(boxes, scores, strict=True):
+                _, _, a, b = cv2.boundingRect(box)
+                if score < 0.87 or a < max(1.8 * b, 0.085 * size) or a * b > 0.15 * h * w:
+                    continue
+                original = cv2.transform(np.float32(box)[None], inverse)[0]
+                cv2.fillPoly(mask, [np.rint(original).astype(np.int32)], 1)
+        return mask
+
     def overprint(self, image):
         """Look for spaced type and light outline fonts missed in a color thumbnail."""
         mask = np.zeros(image.shape[:2], np.uint8)

@@ -281,6 +281,19 @@ def pin_print(scene, detector):
     """Keep the type used for compositing independent of motion classification."""
     u = scene.unit
     image = scene.image
+    if scene.name in ("paper-motion", "color-bloom") and detector and scene.guard.mean() < 0.1:
+        words = detector.oblique(image)
+        if words.any():
+            space = cv2.distanceTransform(1 - words, cv2.DIST_L2, 5)
+            scene.guard = np.maximum(scene.guard, 1 - smooth(space, 1.5 * u, 6 * u))
+            taper = smooth(space, 2 * u, (20 + 12 * scene.strength) * u)
+            if scene.name == "color-bloom":
+                # The angular displacement grows farther from the pivot.
+                reach = (0.25 * np.hypot(scene.dx, scene.dy) + 3.1 * u) * scene.power
+                taper = np.minimum(taper, (space - 1).clip(0) / np.maximum(reach, 1))
+                scene.power *= taper
+            scene.control *= taper
+            scene.info["diagonal_type"] = True
     if scene.name in ("paper-motion", "floating-lights"):
         view = border(image)
         if view is not None:

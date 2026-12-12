@@ -575,7 +575,9 @@ class RadianceScene(Scene):
         if kind == "starlight":
             # A relative exposure keeps dim stars visible. Phases are shared
             # within each connected highlight, separate from the broad sweep.
-            mid, high = np.percentile(value[::3, ::3], [50, 99.7])
+            available = value[::3, ::3][s.guard[::3, ::3] < 0.15]
+            mid, high = np.percentile(available if available.size else value, [50, 99.7])
+            high = max(high, mid + 26)
             detail = value - blur(value, max(1.0, 2.4 * u))
             points = smooth(detail, 8, 44) * smooth(value, mid, high)
             field = smooth(value, mid + 0.08 * (high - mid), high)
@@ -618,6 +620,20 @@ class RadianceScene(Scene):
                     mask = cv2.dilate(thin, kernel(u))
                     self.info["local_strokes"] = True
             self.carrier = blur(mask.astype(np.float32), max(0.4, 0.75 * u))
+            # A low-contrast embossing can be too faint for an absolute
+            # threshold. Normalize only if real variation exists in the print.
+            if not mask.any():
+                variation = np.max(np.abs(rgb - tone), axis=2)
+                limit = float(np.percentile(variation[::3, ::3], 97))
+                if limit > 5:
+                    local = smooth(variation, 0.22 * limit, limit)
+                    self.carrier = 0.39 * local
+                    mask = np.uint8(local > 0.4)
+                    # High-contrast rectangles around very faint type are
+                    # more noticeable than the ink. Fade light into them.
+                    distance = cv2.distanceTransform(np.uint8(s.guard < 0.08), cv2.DIST_L2, 5)
+                    self.guard = np.maximum(self.guard, 1 - smooth(distance, 0, max(3, 38 * u)))
+                    self.info["relative_ink"] = True
             if vignette:
                 self.carrier *= 0.59
             self.path = tau * (0.83 * self.x / self.w + 0.48 * self.y / self.h)

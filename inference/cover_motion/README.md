@@ -1,6 +1,6 @@
 # 커버 한 장에서 주기적인 움직임 예측하기
 
-[동결한 DINOv2 Small](https://huggingface.co/facebook/dinov2-small)로 이미지 패치의 특징을 추출한다. 작은 합성곱 모델이 방향과 효과별 영역을 예측하고, 원화를 어느 좌표에서 다시 읽을지 계산해 H.264 MP4를 만든다. 원화의 파일명, 제목, 작품별 프리셋이나 수동 영역 입력을 사용하지 않는다. 파동 주기, 변위 상한, 저신뢰 처리, 레이어 합성은 코드로 제어한다.
+[동결한 DINOv2 Small](https://huggingface.co/facebook/dinov2-small)로 이미지 패치의 특징을 추출한다. 작은 합성곱 모델이 방향과 효과별 영역을 예측하고, 원화를 어느 좌표에서 다시 읽을지 계산해 H.264 MP4를 만든다. 자동 생성은 원화의 파일명, 제목, 작품별 프리셋과 수동 입력을 사용하지 않는다. 생성 후 원하는 영역을 직접 지정할 수 있다. 파동 주기, 변위 상한, 저신뢰 처리, 레이어 합성은 코드로 제어한다.
 
 ## 실행
 
@@ -124,6 +124,45 @@ python -m inference.cover_motion my-cover.jpg --model student-onnx --student --o
 - [actors.safetensors](cinema/actor.py)는 위치 추정에 사용한다. 서로 겹칠 수 있는 16개 부위와 5개 동작 종류를 패치별로 학습한다. 일부 영역만 교사가 선택하므로 표시되지 않은 종류의 손실을 낮춘다. 실제 영상에서 측정한 움직임의 크기와 선택 가능성을 따로 처리한다.
 - `details.safetensors`는 부위별 특징 평균과 공통의 공분산으로 학습한 15개 선형 분류기다. 예를 들어 동물과 날개의 특징이 같은 곳에 있는지, 한 동물의 가는 끝이 배경과 분리되는지 확인한다. 드문 물체는 비슷한 재질이나 형태와 혼동할 수 있다. 이 헤드는 `actors.safetensors`를 함께 사용한다.
 - `--save-maps`에 `choices`, `actor_*`, `part_*`가 추가된다. `choices`는 추천 분포이고 `actor_*`는 독립적인 영역 점수다. `part_*`는 음수도 가능한 표준화된 반응이다. [합성기에 넘긴 후보](cinema/student.py)의 점수는 SAM의 추정 IoU와 비교할 수 없다. 문자·접촉·경계 조건으로 최종 연출이 달라진다. `--student`와 `--cinema`는 동시에 선택할 수 없다.
+
+## 점으로 영역과 동작을 학습하기
+
+완성된 Student에 선택적으로 추가할 수 있다. `python -m pip install "scipy>=1.11,<2"`를 학습 환경에서 한 번 실행한다. 배포용 실행기에는 SciPy가 필요 없다.
+
+[학습 명령](../train_points.py)은 한 줄에 한 그림을 담은 UTF-8 JSONL을 받는다. 아래는 두 행의 형식 예시다. 실제 훈련 묶음에는 아홉 가지 종류가 모두 있어야 한다.
+
+```jsonl
+{"image":"covers/river.jpg","split":"train","points":{"water":[[32,75],[70,81]],"air":[[55,10]],"hold":[[20,48],[78,22]]}}
+{"image":"covers/tree.jpg","split":"validation","points":{"wind":[[33,18],[68,32]],"hold":[[55,73]]}}
+```
+
+- `image`는 JSONL을 기준으로 한 로컬 경로다. `points`의 각 점은 방향을 보정한 원본의 왼쪽 위를 기준으로 가로와 세로에 대한 백분율 `[x, y]`로 표시한다. 각 좌표는 0 이상 100 미만이다. 사진마다 움직일 점과 고정할 점이 모두 필요하다. 표시하지 않은 패치는 정답에서 제외한다.
+- [채널 순서](cinema/roles.py)는 `water` 물결, `air` 구름·안개, `wind` 식물, `body` 생물·천, `flow` 안료, `light` 발광, `orbit` 회전광, `print` 인쇄면 조명, `hold` 고정이다.
+- 같은 그림의 크롭, 변형과 동일한 작가의 작품이 서로 다른 분할에 들어가지 않도록 먼저 묶는다. 명령은 RGB로 읽은 뒤 완전히 일치하는 중복을 검사한다. 비슷한 그림이나 제작자가 같은 그림은 별도로 확인해야 한다.
+
+```bash
+python -m inference.train_points points.jsonl check-points --encoder student-torch/encoder
+python -m inference.train_points points.jsonl student-torch --encoder student-torch/encoder --refit
+python -m inference.cover_motion.export student-torch student-onnx --bits 8
+```
+
+첫 명령은 훈련 자료만 사용한다. `within_image_ranking`은 같은 표지 안에서 움직이는 점의 점수가 고정할 점보다 높은 비율을 그림별로 구해 평균한 값이다. 동점은 절반으로 계산한다. 두 번째 명령은 검증까지 합쳐 다시 학습하므로 이후에는 새로운 그림으로 평가한다. 기존 `points-v1.npy`를 덮어쓰지 않는다.
+
+동결한 인코더가 마지막 층과 8번째 층에서 뽑은 768개 국소 특징과 같은 그림의 평균 768개, 절편 하나를 사용한다. 가중치는 [1537, 9] 크기의 FP32 행렬이다. 클래스 빈도의 제곱근에 반비례하는 가중치를 곱한 다중 클래스 교차 엔트로피와 절편을 제외한 L2 페널티를 최소화한다. 내보낼 때 `motion.onnx`에 포함된다. `--save-maps`를 쓰면 9개 지도 `points`를 볼 수 있다. 확률이 높아도 재질, 선, 접점과 보존 영역 때문에 다른 동작을 고를 수 있다. 이전 ONNX에도 기존 경로를 유지한다.
+
+별도 실험용 `intent-v1.npy`는 전체 그림의 동작 종류를 바꾸는 선택 구성이다. 세부 부위가 있는 Student와 `scene.onnx`가 필요하다. 위치 학습이나 아래 편집에 필요한 파일은 아니다.
+
+## 자동 생성 뒤에 원하는 범위를 지정하기
+
+한 장씩 `--student --guide`로 편집할 수 있다. 다음은 화면 왼쪽에서 오른쪽으로 바람을 주고 중앙을 고정하는 예다. 셸에서 따옴표가 변형되는 경우 Python의 `subprocess.run`을 사용해 JSON 문자열을 단일 인수로 전달한다.
+
+```bash
+python -m inference.cover_motion cover.jpg --model student-onnx --student --out outputs/edit --guide '{"action":"wind","amount":100,"angle":0,"strokes":[["move",160,[[200,300],[800,300]]],["hold",65,[[500,300]]]]}'
+```
+
+- `action`에는 `auto`, `float`, `wind`, `water`, `flow`, `body`, `air`, `light`, `orbit`을 쓴다. `auto`에서는 고정만 가능하다. `float`에서는 칠한 부분을 단서로 물체 경계를 찾아 분리한다. 분리가 어려우면 칠한 범위에서 변형한다. 나머지 효과는 칠한 곳에서만 동작한다.
+- `amount`는 25~175의 정수 백분율이며 `--strength` 대신 쓴다. `angle`은 오른쪽에서 시계 방향으로 잰 각도 0~359도다. 자동, 물체 이동, 물결, 회전광은 방향을 따로 쓰지 않는다.
+- `strokes`의 각 항목은 `[종류, 반경, 좌표 목록]`이다. 편집 좌표는 학습 표기와 단위가 다르다. x와 y는 각 변을 0~1000으로 나눈 정수다. 반경은 짧은 변의 1000분율로 5~350이다. 고정 `hold`가 이동 `move`보다 우선한다. 선 32개, 점 384개, ASCII 6,144자 이내로 제한한다.
 
 ## 움직임 학습
 

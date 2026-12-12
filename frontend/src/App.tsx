@@ -10,12 +10,14 @@ import {
   renderFile,
   getRenderJob,
   RenderStatusResponse,
+  type MotionGuide,
   searchMusic,
   TrackItem
 } from "./api";
 import AudioControlBar from "./components/AudioControlBar";
 import { CoverExample, Credit, ExampleCovers } from "./components/ExampleCovers";
 import MarqueeText from "./components/MarqueeText";
+import { MotionEditor } from "./components/MotionEditor";
 
 interface HistoryItem {
   id: string;
@@ -61,6 +63,9 @@ export default function App() {
   const [sample, setSample] = useState<CoverExample | null>(null);
   const sampleHistory = useRef(new Map<string, CoverExample>());
   const [sampleBusy, setSampleBusy] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const localHistory = useRef(new Map<string, {file: File; guide?: MotionGuide}>());
+  const original = job ? localHistory.current.get(job.job_id) : undefined;
 
   useEffect(() => {
     if (student && import.meta.env.VITE_PLAYER_DEMO === "1") {
@@ -216,7 +221,7 @@ export default function App() {
     }
   };
 
-  const requestRenderForTrack = async (track: TrackItem | File, example?: CoverExample) => {
+  const requestRenderForTrack = async (track: TrackItem | File, example?: CoverExample, guide?: MotionGuide) => {
     if (createRequestInFlightRef.current) return;
 
     try {
@@ -225,11 +230,17 @@ export default function App() {
       setError(null);
       setJob(null);
       setNotice("");
-      const created = track instanceof File ? await renderFile(track) : await createRenderJob({
+      setShowSource(false);
+      const created = track instanceof File ? await renderFile(track, guide) : await createRenderJob({
         track_id: track.track_id, album_id: track.album_id ?? null, title: track.title,
         artist: track.artist, album_art_url: track.album_art_url, youtube_video_id: track.youtube_video_id
       });
       if (example) sampleHistory.current.set(created.job_id, example);
+      if (track instanceof File) {
+        const recent = localHistory.current;
+        recent.set(created.job_id, { file: track, guide });
+        while (recent.size > 6) recent.delete(recent.keys().next().value!);
+      }
       setNotice(created.cache_hit ? "이전에 만든 영상을 불러왔어요." :
         created.joined ? "같은 표지의 진행 중인 작업을 공유했어요." : "이 PC에서 만든 영상 · 6초 · 24 fps");
       const current = await getRenderJob(created.job_id);
@@ -352,6 +363,7 @@ export default function App() {
       await clearRenderHistory(false);
       setHistoryItems([]);
       sampleHistory.current.clear();
+      localHistory.current.clear();
     } catch (err) {
       setError((err as Error).message);
     }
@@ -466,12 +478,19 @@ export default function App() {
                       if (!video) return;
                       if (video.paused) void video.play(); else video.pause();
                     }}>{playing ? "일시정지" : "재생"}</button>
+                  {original && <button type="button" className="rounded-lg border border-blue-500/40 px-3 py-2" disabled={isRenderingLocked}
+                    onClick={() => setEditing(true)}>움직임 지정</button>}
                   <a href={live2dVideoUrl} download="cover.mp4" className="flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-2 text-white">
                     <Download size={16} /> MP4
                   </a>
                 </div>
               )}
-              {student && notice && <p className={`mt-3 text-center text-xs ${theme.subText}`} role="status">{notice}</p>}
+              {editing && original && <MotionEditor file={original.file} initial={original.guide}
+                onClose={() => setEditing(false)} onApply={guide => {
+                  setEditing(false);
+                  void requestRenderForTrack(original.file, sample ?? undefined, guide);
+                }} />}
+              {student && notice && <p className={`mt-3 text-center text-xs ${theme.subText}`} role="status">{original?.guide ? "직접 지정 · " : ""}{notice}</p>}
               {job?.status === "failed" && <p role="alert" className="mt-3 text-sm text-rose-400">{job.error.message || "생성에 실패했습니다."}</p>}
               <div className="mx-auto mt-4 w-full max-w-[512px]">
                 <MarqueeText

@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from .cinema.roles import DETAILS, ROLES
+from .cinema.roles import DETAILS, POINTS, ROLES
 from .cinema.vision import CHOICES
 from .evidence import Evidence
 from .inputs import (
@@ -57,6 +57,8 @@ class LitePredictor:
             or (meta.get("actors") and not meta.get("choices"))
             or meta.get("details", "") not in ("", ",".join(DETAILS))
             or (meta.get("details") and not meta.get("actors"))
+            or meta.get("points", "") not in ("", ",".join(POINTS))
+            or (meta.get("points") and not meta.get("details"))
             or bool(meta.get("surfaces")) != bool(meta.get("concepts"))
         ):
             raise ValueError("Unexpected studio channels")
@@ -67,6 +69,7 @@ class LitePredictor:
         self.with_choice = bool(meta.get("choices")) and self.with_surfaces
         self.with_actors = bool(meta.get("actors")) and self.with_choice
         self.with_details = bool(meta.get("details")) and self.with_actors
+        self.with_points = bool(meta.get("points")) and self.with_details
         self.run_options = ort.RunOptions()
         self.run_options.only_execute_path_to_fetches = True
 
@@ -93,6 +96,8 @@ class LitePredictor:
             queries[detail].append("actors")
         if studio and student and self.with_details:
             queries[detail].append("details")
+        if studio and student and self.with_points:
+            queries[detail].append("points")
         result = {}
         for budget, names in queries.items():
             values = self.session.run(names, inputs(image, budget), self.run_options)
@@ -106,6 +111,8 @@ class LitePredictor:
             evidence.actors = dict(zip(ROLES, result["actors"], strict=True))
         if "details" in result:
             evidence.details = dict(zip(DETAILS, result["details"], strict=True))
+        if "points" in result:
+            evidence.set_points(result["points"])
         if "surfaces" in result:
             evidence.surfaces = dict(zip(SURFACES, result["surfaces"], strict=True))
             evidence.set_context(result["concepts"], "student")

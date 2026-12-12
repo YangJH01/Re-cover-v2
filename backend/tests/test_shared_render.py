@@ -84,3 +84,43 @@ async def test_upload_does_not_add_an_unrestricted_url_source(storage):
     for url in ("not-a-url", "https://example.org/album.png", "http://is1.mzstatic.com/art.png"):
         with pytest.raises(ValueError):
             await motion.download_album_art(url)
+
+
+@pytest.mark.asyncio
+async def test_only_identical_brush_edits_join_and_invalid_edits_never_queue(storage):
+    import io
+    import json
+
+    from app.services_motion import MotionService
+    from PIL import Image
+
+    model = storage.settings.data_dir / "model"
+    model.mkdir()
+    (model / "motion.onnx").write_bytes(b"version-key-only")
+    settings = replace(storage.settings, motion_model=model)
+    queue = RenderQueueService(settings, Storage(settings), MotionService(settings))
+    request = RenderCreateRequest(track_id="50", artist="artist", title="track", album_art_url="")
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 50), "#e4b427").save(buf, format="PNG")
+    raw = buf.getvalue()
+    guide = {"action": "water", "amount": 100, "angle": 0, "strokes": [["move", 80, [[200, 150]]]]}
+    auto = await queue.create_job(request, upload=raw)
+    edited = await queue.create_job(request, upload=raw, guide=json.dumps(guide))
+    same = await queue.create_job(
+        request, upload=raw, guide=json.dumps({**guide, "angle": 31}, separators=(",", ":"), sort_keys=True)
+    )
+    assert not auto.joined and not edited.joined and same.joined
+    assert len({auto.job_id, edited.job_id, same.job_id}) == 3
+    assert queue.jobs[auto.job_id].guide is None
+    assert queue.jobs[edited.job_id].guide == queue.jobs[same.job_id].guide
+    assert queue.jobs[edited.job_id].cache_key == queue.jobs[same.job_id].cache_key
+    assert queue.jobs[edited.job_id].cache_key != queue.jobs[auto.job_id].cache_key
+    for change in ({"amount": 120}, {"strokes": [["move", 80, [[205, 150]]]]}):
+        distinct = await queue.create_job(request, upload=raw, guide=json.dumps({**guide, **change}))
+        assert not distinct.joined and not distinct.cache_hit
+    with pytest.raises(ValueError):
+        await queue.create_job(request, upload=raw, guide="{}")
+    with pytest.raises(ValueError):
+        await queue.create_job(request, guide=json.dumps(guide))
+    assert queue.queue.qsize() == 4
+    assert len(storage.load_jobs()) == 5

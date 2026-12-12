@@ -124,14 +124,28 @@ export function getRuntime() {
   return apiGet<{ status: string; engine?: string }>("/");
 }
 
-export async function renderFile(file: File): Promise<RenderCreateResponse> {
+export type BrushPoint = [number, number];
+export type BrushLine = ["move" | "hold", number, BrushPoint[]];
+export interface MotionGuide {
+  action: "auto" | "float" | "wind" | "air" | "water" | "body" | "flow" | "light" | "orbit";
+  angle: number;
+  amount: number;
+  strokes: BrushLine[];
+}
+
+export async function renderFile(file: File, guide?: MotionGuide): Promise<RenderCreateResponse> {
   if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 12 * 1024 * 1024) {
     throw new Error("12MB 이하의 JPEG, PNG 또는 WebP 표지를 선택해 주세요.");
   }
   const title = file.name.replace(/\.[^.]+$/, "").trim().slice(0, 160) || "내 표지";
   const params = new URLSearchParams({ title });
   const response = await fetch(`${API_BASE}/api/v1/renders/upload?${params}`, {
-    method: "POST", headers: { "Content-Type": file.type }, body: file
+    method: "POST",
+    headers: {
+      "Content-Type": file.type,
+      ...(guide && { "X-Cover-Guide": JSON.stringify(guide) })
+    },
+    body: file
   });
   if (!response.ok) {
     const data = await response.json().catch(() => null);

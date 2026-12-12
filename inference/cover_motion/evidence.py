@@ -19,6 +19,22 @@ class Evidence:
     choices: np.ndarray | None = None
     actors: dict[str, np.ndarray] = field(default_factory=dict)
     details: dict[str, np.ndarray] = field(default_factory=dict)
+    intent: dict[str, float] = field(default_factory=dict)
+    points: np.ndarray | None = None
+
+    def set_points(self, logits):
+        from .cinema.roles import POINTS
+
+        if (
+            logits.ndim != 3
+            or logits.shape[0] != len(POINTS)
+            or not logits.size
+            or not np.isfinite(logits).all()
+            or (self.actors and logits.shape[1:] != next(iter(self.actors.values())).shape)
+        ):
+            raise ValueError("Expected matching finite point logits")
+        scores = np.exp(logits - logits.max(axis=0))
+        self.points = scores / scores.sum(axis=0)
 
     def set_depth(self, raw):
         """Relative inverse depth, with image-dependent extremes trimmed. Nearer is brighter."""

@@ -55,6 +55,9 @@ async def upload_render_job(
         "image/webp",
     ):
         raise HTTPException(415, "JPEG, PNG, WebP 표지를 선택해 주세요.")
+    hints = request.headers.getlist("x-cover-guide")
+    if len(hints) > 1:
+        raise HTTPException(422, "영역 설정은 한 번만 보내 주세요.")
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > MAX_UPLOAD:
@@ -64,7 +67,7 @@ async def upload_render_job(
         track_id=f"local-{uuid.uuid4()}", title=title, artist="내 파일", album_art_url=""
     )
     try:
-        return await queue_service.create_job(req, upload=bytes(data))
+        return await queue_service.create_job(req, upload=bytes(data), guide=hints[0] if hints else None)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
