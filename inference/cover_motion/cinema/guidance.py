@@ -52,6 +52,30 @@ def strong_lines(gray, u):
     return bars
 
 
+def trunk_mask(gray, trunk, u):
+    """Keep the load-bearing stems while still letting their upper foliage move."""
+    if trunk.max() < 3.5:
+        return np.zeros_like(gray)
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel(20 * u))
+    high = (trunk > 3.5) & (gray < 105) & (background - gray > 15)
+    solid = cv2.morphologyEx(np.uint8(high), cv2.MORPH_OPEN, kernel(2.6 * u))
+    line = np.zeros_like(solid)
+    length = max(12, round(21 * u))
+    for a in [0, 0.34, -0.34]:
+        stencil = np.zeros((2 * length + 1, 2 * length + 1), np.uint8)
+        off = round(a * length)
+        cv2.line(
+            stencil,
+            (length - off, 0),
+            (length + off, 2 * length),
+            1,
+            max(1, round(2 * u)),
+        )
+        vertical = cv2.morphologyEx(solid, cv2.MORPH_OPEN, stencil)
+        line |= vertical
+    return cv2.dilate(line, kernel(13 * u)).astype(np.float32)
+
+
 def support(s, evidence, action, field):
     """Limit sampling as well as compositing. A held destination must not be copied into its neighbor."""
     u = s.unit
@@ -152,11 +176,22 @@ class Drift(Scene):
         gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
         contrast = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, kernel(max(1, 1.6 * u)))
         sharp = smooth(contrast.astype(np.float32), 51, 117)
-        fixed = np.maximum(locks, sharp)
+        # A saturated dot can blend into the sky in grayscale. Distinguish
+        # local chroma changes from the softer luminance pattern of clouds.
+        rgb = image.astype(np.float32)
+        difference = rgb - local_mean(rgb, max(2, round(11 * u)))
+        detail = difference.max(2) - difference.min(2)
+        chroma = smooth(detail, 47, 104)
+        fixed = np.maximum.reduce((locks, sharp, chroma))
         self.control = power * (1 - fixed)
         clean = cv2.erode(self.control, kernel(2 * u))
-        self.sky = background(image, smooth(clean, 0.32, 0.72))
-        self.base = image.astype(np.float32)
+        # Transport only source pixels supported by the material. Treat a
+        # missing sample as no displacement, never as an extrapolated color.
+        valid = smooth(clean, 0.32, 0.72)
+        self.texture = np.dstack((rgb * valid[..., None], valid))
+        density = local_mean(valid, max(3, round(25 * u)))
+        self.density = smooth(density, 0.11, 0.40)
+        self.base = rgb
         self.mask = self.control[..., None]
         self.shape = (max(16, w // 3), max(16, h // 3))
         y, x = np.indices(self.shape[::-1], np.float32)
@@ -180,17 +215,18 @@ class Drift(Scene):
         )
         x += (0.5 - p) * self.tx
         y += (0.5 - p) * self.ty
-        one = remap(self.sky, x, y)
+        one = remap(self.texture, x, y)
         shift = 0.5 if p < 0.5 else -0.5
-        two = remap(self.sky, x - shift * self.tx, y - shift * self.ty)
+        two = remap(self.texture, x - shift * self.tx, y - shift * self.ty)
         w = 0.5 - 0.5 * cos(a)
-        cloud = cv2.addWeighted(one, w, two, 1 - w, 0)
+        mixed = cv2.addWeighted(one, w, two, 1 - w, 0)
+        change = mixed[..., :3] - self.base * mixed[..., 3:]
         # A second thin layer makes motion visible on smooth fog. It uses
         # the source's own highlights, not an animation pasted over the frame.
         light = patch(size, np.tanh(0.92 * translate(self.fog, p)))
-        shade = self.strength * (0.138 * light + 0.04 * np.sin(2 * a))
-        cloud += shade[..., None] * (self.tone * 0.77 - 0.36 * cloud)
-        return self.base + (cloud - self.sky) * self.mask
+        shade = self.strength * self.density * (0.138 * light + 0.04 * np.sin(2 * a))
+        change += shade[..., None] * (self.tone * 0.77 - 0.36 * (self.base + change))
+        return self.base + change * self.mask
 
 
 def soften(power, locks, width):
@@ -225,7 +261,12 @@ def water_field(s, strength, power, locks):
 class Flex(Scene):
     """Low-frequency motion with a delayed response at the ends of a flexible object."""
 
-    def __init__(self, image, strength, power, locks, action, vx=1.0, vy=0.0):
+    def __init__(
+        self, image, strength, power, locks, action, vx=1.0, vy=0.0, layer=None
+    ):
+        self.layer = layer
+        if layer is not None:
+            locks = np.maximum(locks, layer[-1])
         super().__init__(image, strength, "local-" + action, locks)
         u = self.unit
         self.action = action
@@ -257,6 +298,10 @@ class Flex(Scene):
             gy = 1.6 * np.cos(1.42 * self.sway - 3 * a) - 0.041 * gx**2
         dx = patch(size, gx * self.vx - gy * self.vy) * scale
         dy = patch(size, gy * self.vx + gx * self.vy) * scale
+        if self.layer is not None:
+            from .stencil import print_motion
+
+            return print_motion(self.layer, self.x, self.y, dx, dy, self.strength)
         return advect(self.image, self.x, self.y, dx, dy, self.strength).astype(
             np.float32
         )
@@ -349,6 +394,19 @@ OPEN_EFFECTS = {
 }
 
 
+# A motion model trained on painted regions can label a printed texture as
+# liquid. When the point head instead finds illumination, preserve geometry.
+PRINT_EFFECTS = {
+    "color-bloom",
+    "grain-flow",
+    "ink-flex",
+    "signal-line",
+    "grounded",
+    "radial-light",
+    "cloud-drift",
+}
+
+
 def priority(points):
     flat = points[:-1].reshape(len(POINTS) - 1, -1)
     n = min(flat.shape[1], 12)
@@ -413,7 +471,12 @@ def build_field(s, action, strength, power, locks, direction=None):
         return Drift(s.image, strength, power, locks, vx, vy)
     if action not in ("wind", "flow", "body"):
         raise ValueError(f"Unsupported action {action!r}")
-    return Flex(s.image, strength, power, locks, action, vx, vy)
+    from .stencil import screened_ink, separate
+
+    layer = screened_ink(s.image) if action == "flow" else None
+    if layer is None and direction is not None:
+        layer = separate(s.image)
+    return Flex(s.image, strength, power, locks, action, vx, vy, layer)
 
 
 class Mobile(Scene):
@@ -541,9 +604,131 @@ class WingFold(Scene):
         return wing.astype(np.float32) * (1 - 0.075 * lift[..., None])
 
 
+class Together(Scene):
+    """Layer two independent motions while respecting each region's own exclusions."""
+
+    def __init__(self, main, secondary, action):
+        guard = ((main.guard >= 1) & (secondary.guard >= 1)).astype(np.float32)
+        super().__init__(main.image, main.strength, main.name, guard)
+        self.primary = main
+        self.secondary = secondary
+        self.base = self.image.astype(np.float32)
+        self.control = np.maximum(main.control, secondary.control)
+        self.info = dict(
+            main.info,
+            secondary=action,
+            secondary_area=float((secondary.control > 0.15).mean()),
+        )
+        self.extra = {**main.extra, "secondary": secondary.control}
+
+    def draw(self, p, angle):
+        rgb = self.base.copy()
+        for layer in (self.primary, self.secondary):
+            delta = layer.draw(p, angle) - self.base
+            rgb += delta * (1 - layer.guard[..., None])
+        return rgb
+
+
+def complement(result, s, evidence, scores, primary):
+    """Permit one more material when its support is distinct from the main region."""
+    sources = {
+        "air": ("cloud", "sky"),
+        "water": ("water",),
+        "wind": ("tree", "leaf", "flower"),
+    }
+    if primary not in sources or scores[primary] < 0.61 or result.strength == 0:
+        return result
+    for key in sorted(sources, key=scores.get, reverse=True):
+        if key == primary or scores[key] < 0.67:
+            continue
+        point = evidence.points[POINTS.index(key)]
+        visible = point > 0.40
+        if visible.mean() < 0.026:
+            continue
+        material = np.maximum.reduce([evidence.actors[t] for t in sources[key]])
+        if material[visible].mean() < 0.28:
+            continue
+        field = patch(s.grid, point)
+        power, locks = support(s, evidence, key, field)
+        if key == "wind":
+            trunk = patch(s.grid, evidence.details["trunk"])
+            gray = cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)
+            locks = np.maximum(locks, trunk_mask(gray, trunk, s.unit))
+        # The moving part must never be sampled again in the second field.
+        margin = cv2.dilate(
+            np.uint8(result.control > 0.075), kernel(max(1, 5 * s.unit))
+        )
+        locks = np.maximum(locks, margin.astype(np.float32))
+        power *= smooth(field, 0.15, 0.40)
+        if np.mean((power > 0.50) & (locks < 0.12)) < 0.020:
+            continue
+        second = build_field(s, key, result.strength * 0.69, power, locks)
+        if np.mean(second.control > 0.25) > 0.021:
+            return Together(result, second, key)
+    return result
+
+
 def guided(scene, s, evidence, strength):
+    if (
+        scene.name in OPEN_EFFECTS | PRINT_EFFECTS | {"graphic-waves"}
+        and evidence.details["bird"].max() > 10
+        and evidence.points[POINTS.index("body")].max() > 0.30
+    ):
+        from .flock import flying_birds
+
+        birds = flying_birds(s, evidence, strength)
+        if birds is not None:
+            birds.info.update(
+                point_scores=priority(evidence.points),
+                requested="flight",
+                prior=scene.name,
+            )
+            return birds
+    if scene.name not in OPEN_EFFECTS | PRINT_EFFECTS:
+        return scene
+    scores = priority(evidence.points)
+    if scene.name == "drape":
+        return apply_points(scene, s, evidence, strength, scores)
+    if scores["orbit"] > 0.46 and evidence.actors["circle"].max() > 0.53:
+        from .rotor import turning_part
+
+        wheel = turning_part(s, evidence, strength)
+        if (
+            wheel is None
+            and scores["orbit"] >= 0.60
+            and evidence.actors["circle"].max() >= 0.68
+        ):
+            from .clockwork import clockwork
+
+            wheel = clockwork(s, strength)
+        if wheel is not None:
+            wheel.info.update(point_scores=scores, requested="rotate", prior=scene.name)
+            return wheel
+    if (
+        max(scores["orbit"], scores["flow"]) > 0.36
+        and evidence.actors["circle"].max() > 0.50
+    ):
+        from .spiral import Spiral, spiral_center
+
+        pivot = spiral_center(s.image, s.guard)
+        if pivot is not None:
+            coil = Spiral(s, strength, pivot)
+            coil.info.update(point_scores=scores, requested="spiral", prior=scene.name)
+            return coil
+    if scores["body"] > 0.63 and scores["body"] >= max(scores.values()):
+        from .stencil import SwayingPrint, separate
+
+        layer = separate(s.image)
+        if layer is not None:
+            printed = SwayingPrint(s, strength, layer)
+            printed.info.update(point_scores=scores, requested="body", prior=scene.name)
+            return printed
     if scene.name not in OPEN_EFFECTS:
         return scene
+    return apply_points(scene, s, evidence, strength, scores)
+
+
+def apply_points(scene, s, evidence, strength, scores):
     if s.score("rain") > 0.5:
         from .rain import Beads, hanging_drops
 
@@ -554,7 +739,6 @@ def guided(scene, s, evidence, strength):
         hanging_scene = hanging(s, evidence, strength)
         if hanging_scene is not None:
             return hanging_scene
-    scores = priority(evidence.points)
     request = propose(s, evidence, scores)
     scene.info["point_scores"] = {k: round(v, 4) for k, v in scores.items()}
     if not request:
@@ -603,4 +787,4 @@ def guided(scene, s, evidence, strength):
     result.info.update(
         point_scores=scene.info["point_scores"], requested=request, prior=scene.name
     )
-    return result
+    return complement(result, s, evidence, scores, request)

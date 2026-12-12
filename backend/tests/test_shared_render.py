@@ -69,6 +69,13 @@ def test_corrupt_motion_output_or_missing_thumbnail_is_not_a_cache_hit(storage):
     thumb.write_bytes(b"xyz")
     motion.write_meta(key, {"cache_key": key})
     assert motion.cache_exists(key)
+    (folder / "edit.npz").write_bytes(b"valid")
+    motion.write_meta(key, {"cache_key": key})
+    assert motion.cache_exists(key)
+    (folder / "edit.npz").write_bytes(b"corrupt")
+    assert not motion.cache_exists(key)
+    (folder / "edit.npz").write_bytes(b"valid")
+    assert motion.cache_exists(key)
     movie.write_bytes(b"abd")
     assert not motion.cache_exists(key)
     movie.write_bytes(b"abc")
@@ -124,3 +131,17 @@ async def test_only_identical_brush_edits_join_and_invalid_edits_never_queue(sto
         await queue.create_job(request, guide=json.dumps(guide))
     assert queue.queue.qsize() == 4
     assert len(storage.load_jobs()) == 5
+
+    selected = {**guide, "strokes": [["pick", 200, [[150, 150]]]]}
+    with pytest.raises(ValueError):
+        await queue.create_job(request, upload=raw, guide=json.dumps(selected))
+    assert queue.queue.qsize() == 4
+    (model / "affinity-v1.npy").write_bytes(b"version-key-only")
+    enabled = RenderQueueService(settings, Storage(settings), MotionService(settings))
+    first = await enabled.create_job(request, upload=raw, guide=json.dumps(selected))
+    selected["strokes"][0][1] = 15
+    duplicate = await enabled.create_job(request, upload=raw, guide=json.dumps(selected))
+    assert not first.joined and duplicate.joined and enabled.queue.qsize() == 1
+    selected["strokes"][0][2] = [[420, 50]]
+    moved = await enabled.create_job(request, upload=raw, guide=json.dumps(selected))
+    assert not moved.joined and enabled.queue.qsize() == 2

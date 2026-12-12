@@ -53,3 +53,16 @@ def test_changing_the_optional_intent_weights_invalidates_completed_renders(tmp_
     second = MotionService(settings).version
     assert len({original, first, second}) == 3
     assert MotionService(settings).version == second
+
+    selection = model / "affinity-v1.npy"
+    selection.write_bytes(b"point-selector")
+    third = MotionService(settings).version
+    assert third != second
+    selection.write_bytes(b"retrained-point-selector")
+    fourth = MotionService(settings).version
+    assert fourth != third
+    (model / "anchor-v1.npy").write_bytes(b"position")
+    fifth = MotionService(settings).version
+    assert fourth != fifth
+    (model / "proposal-v1.npy").write_bytes(b"automatic")
+    assert MotionService(settings).version != fifth

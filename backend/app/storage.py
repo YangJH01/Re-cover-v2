@@ -72,7 +72,10 @@ class Storage:
             state = json.loads(meta.read_text("utf8"))
             if state["cache_key"] != cache_key:
                 return False
-            for name in ("video.mp4", "thumb.jpg"):
+            names = ["video.mp4", "thumb.jpg"]
+            if "edit.npz" in state["files"] or (self.settings.motion_model / "affinity-v1.npy").is_file():
+                names.append("edit.npz")
+            for name in names:
                 with (render_dir / name).open("rb") as f:
                     if hashlib.file_digest(f, "sha256").hexdigest() != state["files"][name]:
                         return False
@@ -141,7 +144,10 @@ class Storage:
         meta_path = render_dir / "meta.json"
         if self.settings.motion_model:
             data["files"] = {}
-            for name in ("video.mp4", "thumb.jpg"):
+            names = ["video.mp4", "thumb.jpg"]
+            if (render_dir / "edit.npz").is_file():
+                names.append("edit.npz")
+            for name in names:
                 with (render_dir / name).open("rb") as f:
                     data["files"][name] = hashlib.file_digest(f, "sha256").hexdigest()
         temporary = meta_path.with_suffix(".partial")

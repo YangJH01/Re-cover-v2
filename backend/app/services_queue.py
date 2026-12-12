@@ -128,7 +128,10 @@ class RenderQueueService:
             from inference.cover_motion.controls import Guide
 
             try:
-                guide = Guide.parse(guide).encode()
+                edit = Guide.parse(guide)
+                if edit.picks and (not isinstance(self.renderer, MotionService) or not self.renderer.can_pick):
+                    raise ValueError("No point selector installed")
+                guide = edit.encode()
             except ValueError as exc:
                 raise ValueError("영역 설정을 확인해 주세요. 선을 줄이거나 다시 그려 주세요.") from exc
             preset += ":guide-v1:" + hashlib.sha256(guide.encode("ascii")).hexdigest()

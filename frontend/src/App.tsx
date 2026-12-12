@@ -17,6 +17,7 @@ import {
 import AudioControlBar from "./components/AudioControlBar";
 import { CoverExample, Credit, ExampleCovers } from "./components/ExampleCovers";
 import MarqueeText from "./components/MarqueeText";
+import { MotionComparison } from "./components/MotionComparison";
 import { MotionEditor } from "./components/MotionEditor";
 
 interface HistoryItem {
@@ -59,6 +60,7 @@ export default function App() {
   const [displayProgress, setDisplayProgress] = useState(0);
 
   const [student, setStudent] = useState(false);
+  const [canPick, setCanPick] = useState(false);
   const [examples, setExamples] = useState<CoverExample[]>([]);
   const [sample, setSample] = useState<CoverExample | null>(null);
   const sampleHistory = useRef(new Map<string, CoverExample>());
@@ -78,12 +80,15 @@ export default function App() {
   const [notice, setNotice] = useState("");
   const [audio, setAudio] = useState<{ name: string; url: string } | null>(null);
   const [showSource, setShowSource] = useState(false);
+  const [comparing, setComparing] = useState(false);
+  const automaticUrls = useRef(new WeakMap<File, string>());
   const [playing, setPlaying] = useState(true);
   const preview = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     void getRuntime().then(info => {
       setStudent(info.engine === "student");
+      setCanPick(info.selection === "point");
       if (info.status === "degraded") setError("영상 생성기가 중지됐어요. 서버를 다시 실행해 주세요.");
     }).catch(() => setError("렌더 서버에 연결할 수 없어요."));
   }, []);
@@ -95,6 +100,7 @@ export default function App() {
   useEffect(() => {
     const url = selectedTrack?.album_art_url;
     setShowSource(false);
+    setComparing(false);
     if (url && window.matchMedia("(max-width:1023px)").matches) window.scrollTo({ top: 0, behavior: "smooth" });
     return () => {
       if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
@@ -102,6 +108,7 @@ export default function App() {
   }, [selectedTrack?.album_art_url]);
 
   const createRequestInFlightRef = useRef(false);
+  const selection = useRef(0);
   const sessionStartedAtRef = useRef<number>(Date.now());
 
   const isGenerating = sampleBusy || actionLoading || job?.status === "queued" || job?.status === "processing";
@@ -226,11 +233,13 @@ export default function App() {
 
     try {
       createRequestInFlightRef.current = true;
+      selection.current++;
       setActionLoading(true);
       setError(null);
       setJob(null);
       setNotice("");
       setShowSource(false);
+      setComparing(false);
       const created = track instanceof File ? await renderFile(track, guide) : await createRenderJob({
         track_id: track.track_id, album_id: track.album_id ?? null, title: track.title,
         artist: track.artist, album_art_url: track.album_art_url, youtube_video_id: track.youtube_video_id
@@ -239,7 +248,11 @@ export default function App() {
       if (track instanceof File) {
         const recent = localHistory.current;
         recent.set(created.job_id, { file: track, guide });
-        while (recent.size > 6) recent.delete(recent.keys().next().value!);
+        while (recent.size > 6) {
+          const oldest = recent.keys().next().value!;
+          recent.delete(oldest);
+          sampleHistory.current.delete(oldest);
+        }
       }
       setNotice(created.cache_hit ? "이전에 만든 영상을 불러왔어요." :
         created.joined ? "같은 표지의 진행 중인 작업을 공유했어요." : "이 PC에서 만든 영상 · 6초 · 24 fps");
@@ -305,24 +318,30 @@ export default function App() {
       return;
     }
 
+    // A late history response must never pair one cover with a different video.
+    const requested = ++selection.current;
+    setJob(null);
+    setError(null);
+    const recent = localHistory.current.get(item.id);
     const restoredTrack: TrackItem = {
       track_id: item.trackId,
       album_id: item.albumId,
       title: item.title,
       artist: item.artist,
-      album_art_url: item.albumArtUrl ?? "",
+      album_art_url: recent ? URL.createObjectURL(recent.file) : item.albumArtUrl ?? "",
       youtube_video_id: item.youtubeVideoId,
       youtube_embed_url: item.youtubeEmbedUrl,
       score: 1
     };
-    setNotice("");
+    setNotice(recent ? "최근 만든 영상" : "");
     setSample(sampleHistory.current.get(item.id) ?? null);
     setSelectedTrack(restoredTrack);
 
     try {
       const latest = await getRenderJob(item.id);
-      setJob(latest);
+      if (requested === selection.current) setJob(latest);
     } catch {
+      if (requested !== selection.current) return;
       if (item.status === "completed") {
         setJob({
           job_id: item.id,
@@ -350,6 +369,8 @@ export default function App() {
             message: null
           }
         });
+      } else {
+        setError("이전 작업을 불러오지 못했어요.");
       }
     }
   };
@@ -360,6 +381,7 @@ export default function App() {
     }
 
     try {
+      selection.current++;
       await clearRenderHistory(false);
       setHistoryItems([]);
       sampleHistory.current.clear();
@@ -370,6 +392,11 @@ export default function App() {
   };
 
   const live2dVideoUrl = job?.status === "completed" ? absUrl(job.result.video_url) : null;
+  useEffect(() => {
+    if (live2dVideoUrl && original && !original.guide) {
+      automaticUrls.current.set(original.file, live2dVideoUrl);
+    }
+  }, [live2dVideoUrl, original]);
 
   const showExamples = examples.length > 0 && tracks.length === 0;
   const featured = !selectedTrack ? examples[0] : null;
@@ -451,6 +478,10 @@ export default function App() {
                 {showSource && selectedTrack && live2dVideoUrl && (
                   <img src={selectedTrack.album_art_url} alt="원본 표지" className="absolute inset-0 h-full w-full bg-black object-contain" />
                 )}
+                {comparing && selectedTrack && live2dVideoUrl && (
+                  <MotionComparison reference={preview} image={selectedTrack.album_art_url}
+                    edited={!!original?.guide} automatic={original?.guide ? automaticUrls.current.get(original.file) : undefined} />
+                )}
                 {isGenerating && (
                   <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-black/60 backdrop-blur-sm transition-all duration-500">
                     <div className="mb-4 h-16 w-16 animate-spin rounded-full border-4 border-blue-500/30 border-t-blue-500" />
@@ -469,9 +500,12 @@ export default function App() {
               </div>
 
               {student && live2dVideoUrl && (
-                <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-sm">
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-sm">
                   <button type="button" className="rounded-lg border border-blue-500/40 px-3 py-2"
-                    aria-pressed={showSource} onClick={() => setShowSource(v => !v)}>{showSource ? "영상 보기" : "원본 보기"}</button>
+                    aria-pressed={showSource} onClick={() => { setComparing(false); setShowSource(v => !v); }}>{showSource ? "영상 보기" : "원본 보기"}</button>
+                  <button type="button" aria-pressed={comparing}
+                    className="rounded-lg border border-blue-500/40 px-3 py-2 aria-pressed:bg-blue-600 aria-pressed:text-white"
+                    onClick={() => { setShowSource(false); setComparing(v => !v); }}>{comparing ? "비교 닫기" : "밀어서 비교"}</button>
                   <button type="button" className="rounded-lg border border-blue-500/40 px-3 py-2"
                     disabled={showSource} onClick={() => {
                       const video = preview.current;
@@ -486,6 +520,7 @@ export default function App() {
                 </div>
               )}
               {editing && original && <MotionEditor file={original.file} initial={original.guide}
+                selectionJob={canPick ? job?.job_id : undefined}
                 onClose={() => setEditing(false)} onApply={guide => {
                   setEditing(false);
                   void requestRenderForTrack(original.file, sample ?? undefined, guide);
@@ -733,9 +768,9 @@ export default function App() {
         <div className="relative mx-auto flex h-24 w-full max-w-[1600px] items-center px-4 sm:px-6 lg:px-8">
           <div className="hidden min-w-0 flex-1 items-center gap-3 lg:flex lg:max-w-[26%]">
             <div className={`h-12 w-12 shrink-0 rounded-md ${isDarkMode ? "bg-gray-800" : "bg-slate-200"}`}>
-              {selectedTrack && (
+              {(selectedTrack || featured) && (
                 <img
-                  src={selectedTrack.album_art_url}
+                  src={selectedTrack?.album_art_url ?? featured?.file}
                   alt={`${selectedTrack?.title ?? featured?.title} album art thumbnail`}
                   className="h-full w-full rounded-md object-cover"
                   loading="lazy"

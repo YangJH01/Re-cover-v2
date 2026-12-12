@@ -160,9 +160,43 @@ python -m inference.cover_motion.export student-torch student-onnx --bits 8
 python -m inference.cover_motion cover.jpg --model student-onnx --student --out outputs/edit --guide '{"action":"wind","amount":100,"angle":0,"strokes":[["move",160,[[200,300],[800,300]]],["hold",65,[[500,300]]]]}'
 ```
 
-- `action`에는 `auto`, `float`, `wind`, `water`, `flow`, `body`, `air`, `light`, `orbit`을 쓴다. `auto`에서는 고정만 가능하다. `float`에서는 칠한 부분을 단서로 물체 경계를 찾아 분리한다. 분리가 어려우면 칠한 범위에서 변형한다. 나머지 효과는 칠한 곳에서만 동작한다.
+- `action`에는 `auto`, `float`, `wind`, `water`, `flow`, `body`, `air`, `light`, `orbit`, `spin`을 쓴다. `auto`에서는 고정만 가능하다. `float`에서는 칠한 부분을 단서로 물체 경계를 찾아 분리한다. 분리가 어려우면 칠한 범위에서 변형한다. `spin`은 원판 안의 그림 자체를 돌린다. 나머지 효과에서 `move`만 사용하면 칠한 곳에서만 동작한다.
 - `amount`는 25~175의 정수 백분율이며 `--strength` 대신 쓴다. `angle`은 오른쪽에서 시계 방향으로 잰 각도 0~359도다. 자동, 물체 이동, 물결, 회전광은 방향을 따로 쓰지 않는다.
 - `strokes`의 각 항목은 `[종류, 반경, 좌표 목록]`이다. 편집 좌표는 학습 표기와 단위가 다르다. x와 y는 각 변을 0~1000으로 나눈 정수다. 반경은 짧은 변의 1000분율로 5~350이다. 고정 `hold`가 이동 `move`보다 우선한다. 선 32개, 점 384개, ASCII 6,144자 이내로 제한한다.
+
+- `spin`에서 원판별로 `["move",반경,[[중심x,중심y]]]`를 추가한다. 반경은 최대 500이다. `angle`이 180 이상이면 반시계 방향이다. `amount`가 50이면 15도 왕복, 100이면 한 바퀴, 150이면 두 바퀴를 돈다. 원판끼리 겹치지 않게 그린다.
+
+### 한 점에서 움직일 범위 넓히기
+
+점 출력과 부위 지도가 있는 Student에서 같은 디렉터리에 다음 파일을 추가할 수 있다. 기존 자동 모델과 직접 칠한 범위는 이 계수 없이도 동작한다.
+
+| 파일 | 하는 일 |
+|---|---|
+| `affinity-v1.npy` | 누른 패치와 같은 동작을 받을 다른 패치의 점수를 구한다. |
+| `anchor-v1.npy` | 선택한 효과를 적용할 첫 좌표를 제안한다. 없으면 글자를 피하며 주변 점수가 높은 곳을 쓴다. |
+| `proposal-v1.npy` | 위치 점수와 장면 개념을 종합해 일부 자동 연출을 바꾼다. 위 두 파일과 `scene.onnx`가 필요하다. |
+
+점 하나마다 `["pick",15,[[x,y]]]` 형태의 획을 사용한다. 반경을 15로 통일하고 최대 8개까지 허용한다. `wind`, `air`, `water`, `flow`, `body`, `light`, `orbit`에서만 사용한다. 이때 영역 전체를 칠하지 않아도 된다. 같은 동작이 필요한 부분을 추정해 넓히고 `move`로 더하거나 `hold`로 고정할 수 있다. 다른 물체까지 붙을 수 있으므로 편집기의 범위를 확인한다. 이 범위는 최종 픽셀의 정확한 변위와 다를 수 있다.
+
+```bash
+python -m inference.cover_motion cover.jpg --model student-onnx --student --out outputs/edit --guide '{"action":"body","amount":100,"angle":90,"strokes":[["pick",15,[[480,320]]],["hold",80,[[230,510]]]]}'
+```
+
+### 추천과 선택 학습
+
+위치층을 학습하는 JSONL의 각 표지에 `selection`을 추가한다. `--student --save-selection`으로 생성한 `.edit.npz` 파일까지의 경로다. 실행하는 이미지와 표지의 방향, 비율, 내용이 같아야 한다. 점은 앞서 설명한 백분율, 학습 자료의 분할은 `train` 또는 `validation`이다. 훈련 표지와 같은 작품 또는 같은 작가로 학습한 위치층으로 해당 표지의 점수를 만들면 검증에 유리하게 영향을 줄 수 있다. 훈련 표지를 작가별로 분리하고 한 묶음을 제외한 나머지에 학습한 모델로 그 묶음의 입력을 생성한다. 별도 검증 자료는 학습에 포함하지 않는다.
+
+```json
+{"image":"images/art01.png","selection":"maps/art01.edit.npz","split":"train","points":{"wind":[[31,42],[27,56]],"hold":[[60,10]]}}
+```
+
+```bash
+python -m inference.cover_motion images/art01.png --student --model weights/fold-1 --out maps --save-selection --size 640
+python -m inference.train_selection points.jsonl outputs/selection
+python -m inference.train_selection points.jsonl outputs/selection --proposal
+```
+
+첫 학습은 위치 제안과 한 점의 확장, 다음 학습은 자동 동작 분류에 쓰는 가중치를 만든다. 확장 모델에는 같은 동작의 서로 다른 패치 둘 이상과 고정점이 있는 표지가 필요하다. 자동 분류는 서로 다른 장면과 움직임이 필요하며 `scene.onnx`를 활성화한 채 저장한 지도를 쓴다. 같은 이름의 기존 모델은 덮어쓰지 않는다. 학습 후 필요한 계수만 Student 디렉터리에 복사한다. 원화와 위치 정보가 담긴 학습 자료, `.edit.npz` 자체는 공개 폴더에 두지 않는다.
 
 ## 움직임 학습
 

@@ -121,16 +121,32 @@ async function apiDelete<T>(path: string): Promise<T> {
 }
 
 export function getRuntime() {
-  return apiGet<{ status: string; engine?: string }>("/");
+  return apiGet<{ status: string; engine?: string; selection?: "point" }>("/");
 }
 
 export type BrushPoint = [number, number];
-export type BrushLine = ["move" | "hold", number, BrushPoint[]];
+export type BrushLine = ["move" | "hold" | "pick", number, BrushPoint[]];
 export interface MotionGuide {
-  action: "auto" | "float" | "wind" | "air" | "water" | "body" | "flow" | "light" | "orbit";
+  action: "auto" | "float" | "wind" | "air" | "water" | "body" | "flow" | "light" | "orbit" | "spin";
   angle: number;
   amount: number;
   strokes: BrushLine[];
+}
+
+export async function suggestPositions(job: string, signal: AbortSignal): Promise<Partial<Record<MotionGuide["action"], BrushPoint>>> {
+  const response = await fetch(`${API_BASE}/api/v1/renders/${encodeURIComponent(job)}/selection`, {signal});
+  if (!response.ok) throw new Error("추천 위치를 불러오지 못했어요.");
+  return response.json();
+}
+
+export async function previewSelection(job: string, guide: MotionGuide, signal: AbortSignal): Promise<Blob> {
+  const response = await fetch(`${API_BASE}/api/v1/renders/${encodeURIComponent(job)}/selection`, {
+    method: "POST",
+    headers: { "X-Cover-Guide": JSON.stringify(guide) },
+    signal
+  });
+  if (!response.ok) throw new Error("선택 범위를 불러오지 못했어요.");
+  return response.blob();
 }
 
 export async function renderFile(file: File, guide?: MotionGuide): Promise<RenderCreateResponse> {

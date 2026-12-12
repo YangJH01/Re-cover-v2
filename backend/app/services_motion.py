@@ -55,6 +55,9 @@ class MotionService:
         if not model or not (model / "motion.onnx").is_file():
             raise RuntimeError("COVER_MOTION_MODEL must point to the Student ONNX directory")
         self.model = model
+        self.affinity = model / "affinity-v1.npy"
+        self.can_pick = self.affinity.is_file()
+        self.anchor = model / "anchor-v1.npy"
         self.version = self._version()
 
     def _version(self) -> str:
@@ -62,7 +65,10 @@ class MotionService:
         files = [root / "motion_field.py", *sorted((root / "cover_motion").rglob("*.py")), Path(__file__)]
         files.extend(
             self.model / name
-            for name in ("motion.onnx", "ppocr.onnx", "scene.onnx", "intent-v1.npy")
+            for name in (
+                "motion.onnx", "ppocr.onnx", "scene.onnx", "intent-v1.npy",
+                "affinity-v1.npy", "anchor-v1.npy", "proposal-v1.npy",
+            )
             if (self.model / name).is_file()
         )
         digest = hashlib.sha256()
@@ -100,6 +106,7 @@ class MotionService:
                 str(self.model),
                 "--student",
                 *(["--guide", guide] if guide is not None else []),
+                *(["--save-selection"] if self.can_pick else []),
                 "--out",
                 str(staging),
                 "--web",
@@ -141,9 +148,30 @@ class MotionService:
                 )
             await phase_callback("postprocessing")
             await asyncio.to_thread(self._thumbnail, source, staging / "thumb.jpg")
+            if self.can_pick:
+                (staging / (source.stem + ".edit.npz")).replace(render_dir / "edit.npz")
             (staging / "thumb.jpg").replace(thumb)
             output.replace(video)
         return video, thumb
+
+    def selection(self, key: str, guide=None) -> bytes | dict[str, list[int]]:
+        """Re-use this job's cached features without returning them to the client."""
+        from inference.cover_motion.animate import display_image
+        from inference.cover_motion.cinema.affinity import load_weights, preview, suggestions
+        from inference.cover_motion.inputs import open_rgb
+
+        folder = self.settings.renders_dir / key
+        meta = json.loads((folder / "meta.json").read_text("utf8"))
+        if meta["cache_key"] != key or meta["workflow_version"] != self.version:
+            raise ValueError("Stale selection")
+        data = (folder / "edit.npz").read_bytes()
+        if hashlib.sha256(data).hexdigest() != meta["files"]["edit.npz"]:
+            raise ValueError("Corrupt selection")
+        source = self.settings.inputs_dir / f"album_{key}.png"
+        rgb = display_image(open_rgb(source), 640)
+        if guide is None:
+            return suggestions(io.BytesIO(data), rgb, self.anchor if self.anchor.is_file() else None)
+        return preview(rgb, guide, io.BytesIO(data), load_weights(self.affinity))
 
     @staticmethod
     def _thumbnail(source: Path, dest: Path):

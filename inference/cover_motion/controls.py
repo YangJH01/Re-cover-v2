@@ -4,7 +4,7 @@ import json
 import math
 from dataclasses import asdict, dataclass
 
-ACTIONS = ("auto", "float", "wind", "water", "flow", "body", "air", "light", "orbit")
+ACTIONS = ("auto", "float", "wind", "water", "flow", "body", "air", "light", "orbit", "spin")
 
 
 @dataclass(frozen=True)
@@ -16,6 +16,10 @@ class Guide:
 
     def encode(self):
         return json.dumps(asdict(self), separators=(",", ":"))
+
+    @property
+    def picks(self):
+        return [coords[0] for mode, _, coords in self.strokes if mode == "pick"]
 
     @classmethod
     def parse(cls, text):
@@ -41,19 +45,25 @@ class Guide:
             raise ValueError("Invalid brush options")
         result = []
         used = 0
+        picks = 0
         for stroke in strokes:
             if not isinstance(stroke, list) or len(stroke) != 3:
                 raise ValueError("Invalid stroke")
             mode, radius, points = stroke
             if (
-                mode not in ("move", "hold")
+                mode not in ("move", "hold", "pick")
                 or (action == "auto" and mode == "move")
                 or type(radius) is not int
-                or not 5 <= radius <= 350
+                or not 5 <= radius <= (500 if action == "spin" and mode == "move" else 350)
                 or not isinstance(points, list)
                 or not points
             ):
                 raise ValueError("Invalid stroke")
+            if mode == "pick":
+                picks += 1
+                if action in ("auto", "float", "spin") or len(points) != 1 or picks > 8:
+                    raise ValueError("Invalid point selection")
+                radius = 15
             used += len(points)
             if used > 384 or any(
                 not isinstance(p, list)
@@ -63,9 +73,13 @@ class Guide:
             ):
                 raise ValueError("Invalid brush coordinates")
             result.append((mode, radius, tuple(tuple(p) for p in points)))
-        if action != "auto" and not any(mode == "move" for mode, _, _ in result):
+        if action != "auto" and not picks and not any(mode == "move" for mode, _, _ in result):
             raise ValueError("Draw the moving area first")
-        return cls(action, amount, 0 if action in ("auto", "float", "water", "orbit") else angle, tuple(result))
+        if action in ("auto", "float", "water", "orbit"):
+            angle = 0
+        elif action == "spin":
+            angle = 180 if angle >= 180 else 0
+        return cls(action, amount, angle, tuple(result))
 
     def masks(self, shape):
         import cv2
@@ -75,7 +89,7 @@ class Guide:
         layers = {key: np.zeros(shape, np.uint8) for key in ("move", "hold")}
         scale = min(h, w) / 1000
         for mode, radius, points in self.strokes:
-            target = layers[mode]
+            target = layers["move" if mode == "pick" else mode]
             path = np.rint(np.array(points) * [(w - 1) / 1000, (h - 1) / 1000]).astype(np.int32)
             r = max(1, round(scale * radius))
             if len(path) == 1:
@@ -84,7 +98,7 @@ class Guide:
                 cv2.polylines(target, [path], False, 1, 2 * r)
         motion = layers["move"]
         fixed = layers["hold"]
-        if self.action not in ("auto", "float"):
+        if self.action not in ("auto", "float") and not self.picks:
             fixed |= 1 - motion
         return motion.astype(np.float32), fixed.astype(np.float32)
 
@@ -117,7 +131,7 @@ class Guide:
         # The brush can still move a connected patch in place if the cut fails.
         return build_field(s, "body", strength, power, np.maximum(guard, 1 - power))
 
-    def compose(self, rgb, output, materials, text, evidence, strength, original):
+    def compose(self, rgb, output, materials, text, evidence, strength, original, *, affinity=None):
         import numpy as np
 
         from .cinema.director import Direction
@@ -127,18 +141,33 @@ class Guide:
         power, fixed = self.masks(rgb.shape[:2])
         fade = blur(fixed, max(0.8, min(fixed.shape) / 100))
         guard = np.maximum(fixed, fade)
-        if self.action == "auto":
+        if self.action == "spin":
+            from .cinema.rotor import Turntable
+
+            scene = Turntable(rgb, strength, power, fixed, self.angle == 180)
+        elif self.action == "auto":
             scene = original()
             scene.guard = np.maximum(scene.guard, guard)
             scene.control = scene.control * (1 - guard)
         else:
             hint = Direction(rgb, output, materials, text, evidence)
+            if self.picks:
+                from .cinema.affinity import area, grids, locate
+
+                if affinity is None:
+                    raise ValueError("Point selection requires affinity-v1.npy")
+                prob = locate(grids(evidence), affinity, self.action, self.picks)
+                power = area(rgb, prob, power, hint.guard)
+                guard = np.maximum(guard, hint.guard)
             theta = math.radians(self.angle)
             direction = (math.cos(theta), math.sin(theta))
             if self.action == "float":
                 scene = self.floating(hint, strength, power, guard)
             else:
                 scene = build_field(hint, self.action, strength, power, guard, direction)
+        if self.picks:
+            scene.info["picks"] = len(self.picks)
+            scene.extra["selection"] = power
         scene.info["brush"] = self.action
         scene.extra["brush_hold"] = fixed
         return scene

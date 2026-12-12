@@ -41,11 +41,13 @@ class CoverAnimator:
         self._lite = None
         self._cuda = None
         self.context_path = model / "scene.onnx"
+        self.model_dir = model
         self._context = None
         self.motion_only = motion_only
         self.cinema = None
         self.student = student
         self.intent = None
+        self.advisor = None
         if student and (cinema is not None or motion_only):
             raise ValueError("Use the student with materials and without the Cinema vision model")
         if low_memory and cinema is None:
@@ -63,6 +65,12 @@ class CoverAnimator:
                 if not complete or not self.context_path.is_file():
                     raise ValueError("Student intent requires part predictions and scene.onnx")
                 self.intent = IntentHead(model / FILE)
+            from .cinema.advisor import FILE as PROPOSAL, Advisor
+
+            if (model / PROPOSAL).is_file():
+                if not self.context_path.is_file():
+                    raise ValueError("Motion proposals require scene.onnx")
+                self.advisor = Advisor(model)
         if cinema is not None:
             if not (self._lite.with_materials if self._lite is not None else self.material is not None):
                 raise ValueError("Cinema requires material maps")
@@ -247,6 +255,7 @@ class CoverAnimator:
         strength=1.0,
         layers=True,
         save_maps=False,
+        save_selection=False,
         frame_workers=1,
         studio=False,
         context=True,
@@ -286,6 +295,11 @@ class CoverAnimator:
         text = (
             self.guard(working, small_print=studio) if self.guard else np.zeros(working.shape[:2], np.float32)
         )
+        if save_selection:
+            from .cinema.affinity import save_selection as store_selection
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            store_selection(dest.with_suffix(".edit.npz"), evidence, text)
         phases = {}
         if studio:
             from .studio.director import build_scene
@@ -328,11 +342,20 @@ class CoverAnimator:
 
                 if progress:
                     progress("compose")
-                def automatic():
-                    return build_student(working, output, materials, text, strength, evidence)
 
+                def automatic():
+                    scene = build_student(working, output, materials, text, strength, evidence)
+                    if self.advisor is not None:
+                        scene = self.advisor(scene, working, output, materials, text, evidence)
+                    return scene
+
+                affinity = None
+                if guide is not None and guide.picks:
+                    from .cinema.affinity import FILE, load_weights
+
+                    affinity = load_weights(self.model_dir / FILE)
                 loop = automatic() if guide is None else guide.compose(
-                    working, output, materials, text, evidence, strength, automatic
+                    working, output, materials, text, evidence, strength, automatic, affinity=affinity
                 )
             else:
                 if progress:
@@ -488,6 +511,7 @@ def main():
         help="Quantize the Cinema language model to NF4 during loading",
     )
     parser.add_argument("--guide", metavar="JSON", help="Student brush instructions for one image")
+    parser.add_argument("--save-selection", action="store_true", help="Save private Student edit grids")
     args = parser.parse_args()
     guide = None
     if args.guide is not None:
@@ -499,6 +523,8 @@ def main():
             guide = Guide.parse(args.guide)
         except ValueError as exc:
             parser.error(str(exc))
+    if args.save_selection and not args.student:
+        parser.error("--save-selection requires --student")
     if args.low_memory and not args.cinema:
         parser.error("--low-memory requires --cinema")
     if (args.studio or args.cinema or args.student) and (args.motion_only or args.no_layers):
@@ -538,6 +564,7 @@ def main():
             guide=guide,
             layers=not args.no_layers,
             save_maps=args.save_maps,
+            save_selection=args.save_selection,
             web=args.web,
             progress=stage if args.progress else None,
             frame_progress=submitted if args.progress else None,

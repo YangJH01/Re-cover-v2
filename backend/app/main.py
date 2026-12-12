@@ -104,4 +104,5 @@ async def health() -> dict[str, str]:
         if queue_service.worker_task is None or not queue_service.worker_task.done()
         else "degraded",
         "engine": "student" if settings.motion_model else "comfy",
+        **({"selection": "point"} if isinstance(renderer, MotionService) and renderer.can_pick else {}),
     }

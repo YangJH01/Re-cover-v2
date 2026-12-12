@@ -11,7 +11,7 @@ from .cover_motion.cinema.roles import POINTS
 from .cover_motion.encoder import PatchEncoder, grid_size, open_rgb
 
 
-def examples(features, points):
+def labeled_patches(size, points):
     """Read only labeled patches. An unlabeled pixel is not a negative."""
     if not isinstance(points, dict) or not points.keys() <= set(POINTS):
         raise ValueError(f"Expected a mapping from actions to point lists for {POINTS}")
@@ -28,7 +28,12 @@ def examples(features, points):
         ):
             raise ValueError("Expected [x, y] percentages in [0, 100)")
     classes, xy = map(np.asarray, zip(*pairs, strict=True))
-    row, col = (xy[:, ::-1] * features.shape[1:] / 100).astype(int).T
+    row, col = (xy[:, ::-1] * size / 100).astype(int).T
+    return row, col, classes
+
+
+def examples(features, points):
+    row, col, classes = labeled_patches(features.shape[1:], points)
     local = features[:, row, col].T
     context = np.broadcast_to(features.mean((1, 2)), local.shape)
     return np.column_stack((local, context)), classes
