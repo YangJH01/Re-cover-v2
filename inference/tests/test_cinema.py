@@ -18,10 +18,10 @@ from inference.cover_motion.cinema.actor import (
     save_details,
 )
 from inference.cover_motion.cinema.choice import ChoiceHead, load_choice, save_choice
-from inference.cover_motion.cinema.director import Direction, compose, framed_fabric
+from inference.cover_motion.cinema.director import Direction, artwork, compose, framed_fabric
 from inference.cover_motion.cinema.featured import dripping_paint, enrich
 from inference.cover_motion.cinema.garment import garment
-from inference.cover_motion.cinema.graphics import WheelScene, light_source, moonlight
+from inference.cover_motion.cinema.graphics import RadianceScene, WheelScene, light_source, moonlight
 from inference.cover_motion.cinema.grounding import (
     Region,
     Suggestion,
@@ -32,6 +32,7 @@ from inference.cover_motion.cinema.matting import Inpaint, matte, narrow_part
 from inference.cover_motion.cinema.objects import folded_span, over
 from inference.cover_motion.cinema.pigment import striped
 from inference.cover_motion.cinema.print_light import (
+    ReliefLight,
     border,
     caption_margin,
     hard_surface,
@@ -40,7 +41,7 @@ from inference.cover_motion.cinema.print_light import (
 )
 from inference.cover_motion.cinema.roles import DETAILS, ROLES
 from inference.cover_motion.cinema.select import animal_scene, object_scene
-from inference.cover_motion.cinema.shore import crest_angle
+from inference.cover_motion.cinema.shore import ShoreScene, crest_angle, painted_tide
 from inference.cover_motion.cinema.silhouette import SilhouetteScene, StreamerScene, silhouettes
 from inference.cover_motion.cinema.student import (
     appendage_parts,
@@ -48,6 +49,7 @@ from inference.cover_motion.cinema.student import (
     covered_disc,
     motion_hint,
     paint_parts,
+    portrait_parts,
     proposal,
     proposal_regions,
     wing_surface,
@@ -56,6 +58,7 @@ from inference.cover_motion.cinema.vision import CHOICES, agreement
 from inference.cover_motion.cinema.weather import WeatherScene, envelopes, sky_glow
 from inference.cover_motion.evidence import Evidence
 from inference.cover_motion.studio.buoyancy import BuoyancyScene
+from inference.cover_motion.studio.painting import QuillScene
 from inference.cover_motion.studio.shapes import OrbitScene
 from inference.cover_motion.studio.water import TideScene
 from inference.tests.test_studio import blank
@@ -834,3 +837,147 @@ class LayerTests(unittest.TestCase):
         self.assertFalse(np.ptp(frames[:, tree > 0], axis=0).any())
         self.assertFalse(np.ptp(frames[:, 51:60, 40:65], axis=0).any())
         np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_animal_portrait_matches_ears_above_the_eyes_only(self):
+        rgb = np.zeros((196, 198, 3), np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        animal = np.zeros_like(text, np.uint8)
+        eyes = np.zeros_like(text)
+        ears = np.zeros_like(text)
+        animal[78:149, 53:143] = 1
+        for x in (60, 115):
+            ears[30:91, x : x + 21] = 10
+            eyes[101:110, x + 7 : x + 14] = 10
+        animal[ears > 0] = 1
+        rgb[animal > 0] = (110, 172, 152)
+        rgb[eyes > 0] = 15
+        rgb[172:181, 42:157] = 205
+        self.assertFalse(portrait_parts(animal, {"eye": eyes, "ear": ears[::-1]}, 0.9))
+        parts = portrait_parts(animal, {"eye": eyes, "ear": ears}, 0.9)
+        self.assertEqual([r.label for r in parts], ["animal", "eye", "eye", "ear", "ear"])
+        fields["face"][:] = 0.74
+        s = Direction(rgb, pred, fields, text, Evidence())
+        s.student = True
+        scene = animal_scene(s, parts, 1)
+        self.assertEqual(scene.name, "animal")
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+        a, b = scene.frame(0), scene.frame(0.41)
+        self.assertGreater(cv2.absdiff(a, b)[:70].max(), 100)
+        np.testing.assert_array_equal(a[164:], b[164:])
+
+    def test_bent_quill_never_copies_a_protected_caption(self):
+        rgb = np.full((240, 280, 3), 205, np.uint8)
+        rgb[:, 30:60] = 145
+        rgb[52:67, 38:255] = (182, 10, 10)
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["feather"] = np.full_like(fields["sky"], 0.97)
+        text[52:67, 38:255] = 1
+        scene = QuillScene(Direction(rgb, pred, fields, text, Evidence()), 2.0)
+        for t in (0, 0.22, 0.52, 0.69, 0.85):
+            frame = scene.frame(t)
+            self.assertFalse(np.any(frame[text == 0, 1] < 110))
+            np.testing.assert_array_equal(frame[text > 0], rgb[text > 0])
+        self.assertGreater(cv2.absdiff(scene.frame(0.19), scene.frame(0.6)).max(), 10)
+
+    def test_dim_highlights_can_pulse_without_manufacturing_light_on_a_blank(self):
+        rgb = np.full((176, 202, 3), 12, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        s = Direction(rgb, pred, fields, text, Evidence())
+        dark = RadianceScene(s, 1, "street-lights", [])
+        np.testing.assert_array_equal(dark.frame(0.5), rgb)
+        cv2.circle(rgb, (112, 54), 8, (56, 60, 70), -1)
+        dim = RadianceScene(s, 1, "street-lights", [])
+        peak = np.ptp(np.stack([dim.frame(i / 12) for i in range(12)]), axis=0)
+        self.assertGreater(peak[54, 112].max(), 20)
+        self.assertEqual(peak[10, 10].max(), 0)
+        np.testing.assert_array_equal(dim.frame(0), dim.frame(1))
+
+    def test_a_bright_sky_source_can_overrule_weak_water_but_not_a_strong_lake(self):
+        rgb = np.full((208, 240, 3), 42, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["sky"][:8, :] = 1
+        fields["sun"] = fields["sky"].copy()
+        glow = np.zeros_like(text, np.uint8)
+        glow[32:58, 102:130] = 1
+        rgb[glow > 0] = 251
+        water = np.zeros_like(glow)
+        water[133:, :] = 1
+        liquid = proposal("water", "ripple", water, 1)
+        parts = [liquid, proposal("light", "glow", glow, 1)]
+        for confidence in (0.24, 0.92):
+            fields["water"][10:] = confidence
+            s = Direction(rgb, pred, fields, text, Evidence())
+            s.student = True
+            scene = ShoreScene(s, 1, parts, [liquid])
+            self.assertIsNotNone(scene.halo)
+            self.assertEqual(bool(scene.amp.any()), confidence > 0.5)
+            np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_flat_blue_bands_do_not_float_an_animal_without_an_uneven_waterline(self):
+        rgb = np.full((192, 228, 3), (182, 190, 208), np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["water"][10:] = 0.83
+        animal = np.zeros_like(text, np.uint8)
+        cv2.ellipse(animal, (118, 93), (61, 35), 0, 0, 360, 1, -1)
+        rgb[animal > 0] = (95, 91, 110)
+        rgb[0:21] = 8
+        rgb[169:] = 8
+        rgb[125:169] = (45, 115, 164)
+        rgb[92:98, 95:103] = 3
+        regions = [proposal("animal", "protect", animal, 0.90)]
+        state = Direction(rgb, pred, fields, text, Evidence())
+        self.assertIsNone(painted_tide(state, regions, 1))
+        for x in range(rgb.shape[1]):
+            y = 123 + round(4 * np.cos(x * 0.16))
+            rgb[y:169, x] = (45, 115, 164)
+            rgb[117:y, x] = (95, 91, 110)
+        s = painted_tide(state, regions, 1)
+        self.assertIsNotNone(s)
+        frames = np.stack([s.frame(t) for t in np.arange(16) / 16])
+        change = np.ptp(frames, axis=0)
+        self.assertFalse(change[:22].any())
+        self.assertFalse(change[169:].any())
+        self.assertGreater(change[85:105, 90:110].max(), 50)
+        self.assertGreater(change[117:132].max(), 35)
+        np.testing.assert_array_equal(s.frame(0), s.frame(1))
+
+    def test_dense_texture_does_not_lock_the_entire_canopy(self):
+        rgb = np.random.default_rng(12).integers(0, 240, (256, 256, 3), dtype=np.uint8)
+        rgb[60:64] = 249
+        pred, text, fields = blank(*rgb.shape[:2])
+        fields["foliage"][:] = 1
+        state = Direction(rgb, pred, fields, text, Evidence())
+        scene = WeatherScene(state, 1, [], "canopy", preserve_lines=True)
+        self.assertGreater(scene.canopy.mean(), 0.30)
+        self.assertLess(scene.canopy[61].mean(), 0.22)
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+
+    def test_lighting_uses_relief_and_keeps_blank_margin(self):
+        rgb = np.full((140, 225, 3), 18, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        cv2.circle(rgb, (95, 76), 39, (135, 121, 148), -1)
+        flat = Direction(rgb, pred, fields, text, Evidence())
+        ramp = np.linspace(0.05, 0.95, 225, dtype=np.float32)[None, :].repeat(140, 0)
+        scene = ReliefLight(flat, 1)
+        flat.depth = ramp
+        lit = ReliefLight(flat, 1)
+        self.assertGreater(cv2.absdiff(scene.frame(0.05), lit.frame(0.05)).max(), 6)
+        self.assertGreater(cv2.absdiff(lit.frame(0.15), lit.frame(0.58)).max(), 24)
+        np.testing.assert_array_equal(lit.frame(0.2)[:, :34], rgb[:, :34])
+        np.testing.assert_array_equal(lit.frame(0), lit.frame(1))
+        np.testing.assert_array_equal(ReliefLight(flat, 0).frame(0.41), rgb)
+
+    def test_printed_box_intersecting_a_round_motif_does_not_cut_a_hole_in_the_spin(self):
+        rgb = np.full((280, 280, 3), 245, np.uint8)
+        pred, text, fields = blank(*rgb.shape[:2])
+        for r, v in [(102, 33), (95, 90), (78, 156), (60, 127), (42, 155), (16, 76)]:
+            cv2.circle(rgb, (139, 139), r, (v, v, v), -1)
+        text[118:131, 73:113] = 1
+        rgb[120:129, 77:105] = (195, 80, 102)
+        state = Direction(rgb, pred, fields, text, Evidence(concepts={"circle": 0.0}))
+        state.student = True
+        scene = artwork(state, [], 1)
+        self.assertEqual(scene.name, "radial-light")
+        self.assertTrue(scene.fixed)
+        np.testing.assert_array_equal(scene.frame(0), scene.frame(1))
+        self.assertGreater(cv2.absdiff(scene.frame(0.5), scene.frame(0.0))[118:131, 73:113].max(), 10)

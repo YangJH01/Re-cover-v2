@@ -137,6 +137,47 @@ def sky_glow(s, parts, strength):
     return VeilScene(s, strength, field, parts)
 
 
+def structural_edges(gray, u):
+    """Separate continuous straight contours from dotted patterns in a print."""
+    lines = cv2.HoughLinesP(
+        cv2.Canny(gray, 48, 111),
+        1,
+        np.pi / 360,
+        threshold=max(14, round(44 * u)),
+        minLineLength=max(12, round(55 * u)),
+        maxLineGap=max(2, round(6 * u)),
+    )
+    strokes = np.zeros_like(gray)
+    width = max(2, round(4 * u))
+    if lines is not None:
+        for x, y, a, b in lines.reshape(-1, 4):
+            cv2.line(strokes, (x, y), (a, b), 1, width)
+    # A dense halftone can produce hundreds of long Hough lines by
+    # joining unrelated dots. Require continuous support in that case.
+    if strokes.mean() > 0.22:
+        strokes.fill(0)
+        segments = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD).detect(gray)[0]
+        if segments is not None:
+            for x, y, a, b in segments.reshape(-1, 4):
+                if (a - x) ** 2 + (b - y) ** 2 >= max(12, 59 * u) ** 2:
+                    cv2.line(
+                        strokes,
+                        (round(float(x)), round(float(y))),
+                        (round(float(a)), round(float(b))),
+                        1,
+                        width,
+                    )
+    # Even a noisy print can have a solid rule across it. Opposite
+    # gradients cancel in the median along a row or column.
+    for values, mask in ((gray, strokes), (gray.T, strokes.T)):
+        slope = np.diff(values.astype(np.float32), axis=0)
+        rows = np.flatnonzero(abs(np.median(slope, axis=1)) > 38)
+        pad = max(1, round(2 * u))
+        for row in rows:
+            mask[max(0, row - pad) : row + 2 + pad] = 1
+    return strokes
+
+
 class WeatherScene(Scene):
     """Large air masses travel past the horizon; anchored foliage bends in gusts."""
 
@@ -145,22 +186,14 @@ class WeatherScene(Scene):
         u = self.unit
         fixed, free = envelopes(s, regions)
         if preserve_lines:
-            gray = cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)
-            edges = cv2.Canny(gray, 48, 111)
-            lines = cv2.HoughLinesP(
-                edges,
-                1,
-                np.pi / 360,
-                threshold=max(14, round(44 * u)),
-                minLineLength=max(12, round(55 * u)),
-                maxLineGap=max(2, round(6 * u)),
-            )
-            if lines is not None:
-                strokes = np.zeros_like(gray)
-                for x, y, a, b in lines.reshape(-1, 4):
-                    cv2.line(strokes, (x, y), (a, b), 1, max(2, round(4 * u)))
-                fixed = np.maximum(fixed, strokes)
-                free *= smooth(cv2.distanceTransform(1 - strokes, cv2.DIST_L2, 5), u, 27 * u)
+            strokes = structural_edges(cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY), u)
+            fixed = np.maximum(fixed, strokes)
+            free *= smooth(cv2.distanceTransform(1 - strokes, cv2.DIST_L2, 5), u, 27 * u)
+        if s.intent == "foliage":
+            for item in find(regions, "circle disc globe"):
+                if 0.012 < item.mask.mean() < 0.28:
+                    fixed = np.maximum(fixed, item.mask)
+                    free *= smooth(cv2.distanceTransform(1 - item.mask, cv2.DIST_L2, 5), u, 16 * u)
         self.fixed = fixed
         if kind != "moving-mist":
             self.guard = np.maximum(self.guard, blur(fixed, max(1, 3 * u)))

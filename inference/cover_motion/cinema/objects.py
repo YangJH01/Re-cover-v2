@@ -73,10 +73,12 @@ class FoldedWing(Scene):
         span = np.ptp(position[area > 0])
         self.reach = (position - position[area > 0].min()) / max(1.0, span)
         support = smooth(depth, 0.0, max(2.0, 13 * self.unit))
+        self.illumination = None
         self.bend = support * np.minimum(0.19 * depth, 0.034 * span)
         self.bend *= 0.48 + 0.52 * self.reach
         self.control[self.bounds] = self.bend / max(1.0, self.bend.max())
-        self.extra["flight_surface"] = self.control
+        self.surface = self.control
+        self.extra["flight_surface"] = self.surface
         self.info = {"parts": ["bird", "wing"], "attachment": "broad"}
 
     def draw(self, p, a):
@@ -84,9 +86,11 @@ class FoldedWing(Scene):
         along = 2 * a - 1.9 * self.reach
         sweep = self.strength * self.bend * (np.sin(along) + 0.24 * np.cos(3 * a - 3.8 * self.reach))
         lift = self.strength * self.bend * 0.34 * np.cos(along)
-        result = self.image.astype(np.float32)
+        result = (
+            self.illumination.draw(p, a) if self.illumination is not None else self.image.astype(np.float32)
+        )
         feather = remap(result, self.xx + ay * sweep - ax * lift, self.yy - ax * sweep - ay * lift)
-        shade = 0.095 * self.strength * self.control[self.bounds] * np.cos(along + 0.2)
+        shade = 0.095 * self.strength * self.surface[self.bounds] * np.cos(along + 0.2)
         result[self.bounds] = feather * (1 + shade[..., None])
         return result
 
@@ -420,7 +424,7 @@ class ObjectScene(Scene):
 class AnimalScene(Scene):
     """Keep the muzzle and eyes in a single pose. Let the pinna twitch at its base."""
 
-    def __init__(self, s, strength, eyes, ears):
+    def __init__(self, s, strength, eyes, ears, body=()):
         super().__init__(s.image, strength, "animal", s.guard)
         self.light = []
         self.mobility = np.zeros_like(s.guard)
@@ -466,6 +470,16 @@ class AnimalScene(Scene):
         if ears:
             # Close-ups have a cropped neck and a clear background above the brow.
             pose = 1 - smooth(self.y / self.h, 0.62, 1)
+            if body:
+                # Keep the subtle body motion away from unrelated print below the muzzle.
+                distance = cv2.distanceTransform(1 - union(body + ears + eyes), cv2.DIST_L2, 5)
+                pose *= 1 - smooth(distance, 2 * self.unit, 15 * self.unit)
+                clearance = cv2.distanceTransform(np.uint8(self.guard < 0.1), cv2.DIST_L2, 5)
+                rest = smooth(clearance, self.unit, 36 * self.unit)
+                self.mobility *= rest
+                self.arc *= rest
+                self.gain *= rest
+                pose *= rest
             self.breath = pose * smooth(self.y / self.h, 0, 0.13)
         self.control = np.maximum(self.gain, union(eyes) * 0.49)
         self.control = np.maximum(self.control, self.breath * 0.36)

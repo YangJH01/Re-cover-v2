@@ -177,6 +177,48 @@ def wing_surface(whole, score, level):
     return biggest((seed > 0) | tips)
 
 
+def portrait_parts(mask, details, weight):
+    """Check for ears above an eye line before applying a local twitch."""
+    if mask.mean() < 0.09 or not {"eye", "ear"}.issubset(details):
+        return []
+    h, w = mask.shape
+    if min(signal(details["eye"]), signal(details["ear"])) < 7.5:
+        return []
+
+    def components(label, action, low, high):
+        field = details[label]
+        values = patch((w, h), field)
+        _, groups, stats, _ = cv2.connectedComponentsWithStats(np.uint8(values > 0.64 * signal(field)))
+        parts = []
+        for idx in 1 + np.argsort(-stats[1:, 4]):
+            _, _, b, d, area = stats[idx]
+            if not low * mask.size < area < high * mask.size or min(b, d) < 0.01 * min(w, h):
+                continue
+            piece = np.uint8(groups == idx)
+            if label == "ear" and np.count_nonzero(piece & mask) < 0.42 * area:
+                continue
+            parts.append(proposal(label, action, piece, weight))
+            if len(parts) == 2:
+                break
+        return parts
+
+    eyes = components("eye", "glint", 0.0007, 0.045)
+    if not eyes:
+        return []
+    centers = [np.mean(np.nonzero(p.mask), 1) for p in eyes]
+    if len(eyes) == 2 and abs(centers[0][0] - centers[1][0]) > 0.09 * h:
+        return []
+    line = float(np.mean(centers, axis=0)[0])
+    ears = []
+    for part in components("ear", "sway", 0.007, 0.19):
+        _, y, b, d = cv2.boundingRect(part.mask)
+        if d > b and y + 0.66 * d < line:
+            ears.append(part)
+    if ears:
+        return [proposal("animal", "protect", mask, weight), *eyes, *ears]
+    return []
+
+
 def appendage_parts(image, mask, details, weight):
     h, w = mask.shape
     wing = details["wing"]
@@ -327,7 +369,11 @@ def proposal_regions(image, evidence, intent, text):
                     if tube is not None:
                         candidates.append(tube)
                         continue
-        if weight < (0.60 if matches else 0.65 if corroborated else 0.78):
+        # A weak disc hypothesis needs independent evidence of a large, printed rim.
+        faint_rim = (
+            role == "circle" and matches and weight >= 0.50 and supports("circle") and text.mean() > 0.12
+        )
+        if not faint_rim and weight < (0.60 if matches else 0.65 if corroborated else 0.78):
             continue
         mask = np.uint8(patch((w, h), p) > max(0.38, 0.59 * weight))
         if not 0.002 < mask.mean() < 0.90:
@@ -343,7 +389,7 @@ def proposal_regions(image, evidence, intent, text):
             elif role in ("cloth", "flower"):
                 continue
         if role == "animal" and details:
-            subparts = appendage_parts(image, mask, details, weight)
+            subparts = portrait_parts(mask, details, weight) or appendage_parts(image, mask, details, weight)
             if subparts:
                 candidates.extend(subparts)
                 continue
@@ -372,12 +418,16 @@ def proposal_regions(image, evidence, intent, text):
                 # Use the measured outer rim when it agrees with the patches.
                 disk = cv2.circle(np.zeros_like(mask), (round(cx), round(cy)), round(r), 1, -1)
                 overlap = int((mask & disk).sum()) / mass
+                if weight < 0.60 and (overlap < 0.85 or support < 1.0 or count < 2 or r < 0.22 * min(w, h)):
+                    continue
                 if overlap > 0.48 and support * overlap > best:
                     selected = disk
                     best = support * overlap
             if selected is not None:
                 mask = selected
                 label = "disc"
+            elif weight < 0.60:
+                continue
         candidates.append(proposal(label, action, mask, weight))
     return sorted(candidates, key=lambda r: -r.quality)[:6]
 

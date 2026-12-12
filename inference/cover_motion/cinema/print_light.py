@@ -1,6 +1,6 @@
 """Lighting on rigid materials such as printed ink, metal or an architectural plate."""
 
-from math import tau
+from math import cos, sin, tau
 
 import cv2
 import numpy as np
@@ -9,6 +9,65 @@ from ..planner import blur
 from ..studio.ambient import print_strokes
 from ..studio.core import Scene, kernel, smooth
 from .select import find, has
+
+
+def faint_sweep(scene):
+    """Estimate visible change before encoding a weak, lighting-only fallback."""
+    if not scene.strength or scene.flow is not None:
+        return False
+    lo = scene.frame(0)[::3, ::3].copy()
+    hi = lo.copy()
+    for i in range(1, 6):
+        rgb = scene.frame(i / 6)[::3, ::3]
+        np.minimum(lo, rgb, out=lo)
+        np.maximum(hi, rgb, out=hi)
+    return np.mean((hi - lo).max(2) > 21 * scene.strength) < 0.105
+
+
+class ReliefLight(Scene):
+    """A moving light grazing the predicted relief, with the surface fixed."""
+
+    def __init__(self, s, strength):
+        super().__init__(s.image, strength, "relief-light", 0.50 * print_strokes(s))
+        rgb = self.image.astype(np.float32)
+        self.original = rgb
+        u = self.unit
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        # Depth supplies the broad slopes. Fine pigment variation provides a
+        # small local normal on engraved or printed features.
+        height = blur(gray, max(1.0, 2.1 * u)) / 255
+        if s.depth is not None:
+            height = 0.28 * height + 0.72 * blur(s.depth, max(1.0, 6 * u))
+        dx = cv2.Sobel(height, cv2.CV_32F, 1, 0, ksize=3)
+        dy = cv2.Sobel(height, cv2.CV_32F, 0, 1, ksize=3)
+        scale = max(float(np.percentile(np.hypot(dx, dy)[::4, ::4], 88)), 0.045 / max(0.2, u))
+        dx /= scale
+        dy /= scale
+        norm = np.sqrt(1 + dx * dx + dy * dy)
+        self.nx, self.ny, self.nz = -dx / norm, -dy / norm, 1 / norm
+        paper = np.median(rgb[::6, ::6], (0, 1)).astype(np.float32)
+        pigment = abs(rgb - paper).max(2)
+        if (pigment < 8).mean() > 0.54:
+            mask = smooth(pigment, 14, 76)
+            mask = np.maximum(mask, 0.6 * blur(mask, max(1, 3 * u)))
+        else:
+            mask = 0.62 + 0.38 * smooth(gray, 12, 153)
+        self.control = mask * (0.74 + 0.33 * s.color)
+        self.tint = np.float32([1.0, 0.92, 0.79]) if paper[0] > paper[2] else np.float32([0.81, 0.92, 1])
+        self.track = tau * (0.61 * self.x / self.w - 0.37 * self.y / self.h + 0.14 * height)
+
+    def draw(self, p, a):
+        grazing = self.nx * cos(a) + self.ny * sin(a)
+        key = 0.8 * grazing + 0.6 * self.nz
+        highlight = np.maximum(0.0, 0.4472 * grazing + 0.8944 * self.nz) ** 22
+        band = (0.5 + 0.5 * np.cos(self.track - a)) ** 6
+        amount = self.strength * self.control
+        shade = (0.25 * (key - 0.6 * self.nz) + 0.31 * (band - 0.41)) * amount
+        light = (0.29 * highlight + 0.10 * band) * amount
+        rgb = self.original
+        return rgb * (1 + np.minimum(0, shade)[..., None]) + (255 - rgb) * (
+            (light + np.maximum(0, shade))[..., None] * self.tint
+        )
 
 
 class Sheen(Scene):
@@ -51,6 +110,10 @@ class Sheen(Scene):
                 # Low-contrast paper needs a smaller tone scale. A fixed
                 # cutoff can leave only one or two moving pixels.
                 self.control = np.maximum(self.control, 0.12 + 0.48 * smooth(difference, 5, 36))
+        # A large OCR rectangle can cover a line drawing. Geometry is
+        # already locked here, so allow moderate lighting on those strokes.
+        if not architecture and not self.radial and self.guard.mean() > 0.12:
+            self.guard *= 0.32
         self.reflect = blur(self.control, max(1, 5.0 * u))
         self.tint = (
             np.float32([0.91, 0.97, 1.0])
@@ -87,7 +150,7 @@ def hard_surface(s, regions, strength, proposed):
         for item in find(regions, "disc disk cd record vinyl dial"):
             _, _, width, height = cv2.boundingRect(item.mask)
             # The student's disc label requires both a measured rim and patch agreement.
-            verified = getattr(s, "student", False) and item.label == "disc" and item.quality >= 0.60
+            verified = getattr(s, "student", False) and item.label == "disc" and item.quality >= 0.50
             if (
                 (verified or item.quality > 0.65)
                 and 0.79 < width / height < 1.24

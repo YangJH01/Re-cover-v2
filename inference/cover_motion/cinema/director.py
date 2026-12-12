@@ -9,6 +9,7 @@ from ..studio.director import Signals, principal
 from ..studio.fabric import FabricScene
 from ..studio.flame import FlameScene
 from ..studio.painting import ShaftScene, bright_opening
+from ..studio.shapes import OrbitScene
 from ..studio.water import TideScene
 from .featured import dripping_paint, enrich
 from .garment import garment
@@ -25,10 +26,10 @@ from .graphics import (
     moonlight,
 )
 from .pigment import GrainScene, PigmentScene, grain, striped
-from .print_light import Sheen, border, caption_margin, hard_surface, inset_window
+from .print_light import ReliefLight, Sheen, border, caption_margin, faint_sweep, hard_surface, inset_window
 from .rain import Shower
 from .select import animal_scene, find, object_scene
-from .shore import shore
+from .shore import painted_tide, shore
 from .silhouette import StreamerScene, silhouettes
 from .weather import WeatherScene, sky_glow
 
@@ -95,9 +96,17 @@ def artwork(s, regions, strength):
                 continue
             faces = find(regions, "portrait eye face hand")
             if any(np.mean(subject.mask[area]) > 0.05 for subject in faces):
+                if s.student and score > 1.0 and s.score("circle") > 0.52:
+                    return WheelScene(s, strength, circle, regions, fixed=True)
                 continue
             if count >= 4 or (r < 0.22 * min(s.grid) and not find(regions, "planet globe")):
-                return WheelScene(s, strength, circle, regions)
+                # A round window may belong to an arch. Rotate its light
+                # instead of the artwork and the masonry around it.
+                parts = find(regions, "building structure wall arch")
+                # Rotating a disk under a stationary text box duplicates
+                # the glyphs, even when the box covers very little of it.
+                fixed = (s.guard[area] > 0.5).mean() > 0.001 or any(r.mask[area].mean() > 0.1 for r in parts)
+                return WheelScene(s, strength, circle, regions, fixed=fixed)
         if s.score("circle", "sphere") > 0.5 and s.score("abstract") > 0.31:
             disk = color_disk(image)
             if disk is not None:
@@ -110,7 +119,10 @@ def artwork(s, regions, strength):
     if (flat > 0.58 and (s.detected.mean() > 0.12 or s.score("type") > 0.6)) or (
         find(regions, "geometric polygon diagram") and s.score("line") > 0.40
     ):
-        if (abs(thumb - np.median(thumb, (0, 1))).max(2) > 60).mean() < 0.005:
+        deviation = abs(thumb - np.median(thumb, (0, 1))).max(2)
+        if np.percentile(deviation, 99.95) < 100 or (
+            (deviation > 60).mean() < 0.004 and np.ptp(np.median(thumb, (0, 1))) > 50
+        ):
             return Sheen(s, strength)
         return RadianceScene(s, strength, "ink-light", regions)
     if s.score("glow") > 0.35 and (s.peak("building") > 0.3 or find(regions, "streetlight sign lamp neon")):
@@ -217,14 +229,35 @@ def direct(s, regions, strength, fill):
         "wind-hair",
     ):
         return enrich(scene, s, regions, fill)
+    if isinstance(scene, OrbitScene) and scene.obstructed:
+        return scene
     framed = framed_fabric(s, strength)
     if framed is not None:
         return framed
+    if (
+        s.student
+        and s.intent == "foliage"
+        and s.peak("foliage") > 0.44
+        and scene.name in ("light-sweep", "rising-fire")
+        and s.score("fire") < 0.45
+    ):
+        return WeatherScene(s, strength, regions, "canopy", preserve_lines=True)
     if scene.name in ("paper-motion", "ink-flex") and (
         (s.peak("foliage") > 0.40 and s.intent == "foliage")
         or (find(regions, "tree") and ruled_surface(cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)))
     ):
         return WeatherScene(s, strength, regions, "canopy", preserve_lines=True)
+    # A pale sky above masonry or a white shore is weak evidence for
+    # precipitation. Preserve foreground contours under the moving sky.
+    if (
+        s.student
+        and scene.name == "snowfall"
+        and s.intent != "snow"
+        and s.peak("sky") > 0.62
+        and s.peak("cloud") > 0.45
+        and max(s.peak("building"), s.peak("water")) > 0.36
+    ):
+        return WeatherScene(s, strength, regions, "moving-mist", preserve_lines=True)
     if scene.name == "rising-fire" and s.intent != "flame":
         # A red print or bright window is not sufficient evidence for sparks.
         if s.score("fluid", "waves") > 0.50 and s.peak("water") > 0.41 and not find(regions, "fire flame"):
@@ -399,13 +432,27 @@ def direct(s, regions, strength, fill):
         or (s.intent == "foliage" and s.score("petals", "leaves") > 0.48 and not find(regions, "flower leaf"))
     ):
         return WeatherScene(s, strength, regions, "canopy", preserve_lines=bool(find(regions, "structure")))
+    if s.student and scene.name in ("light-sweep", "paper-motion", "atmosphere", "tide", "cloud-drift"):
+        painted = painted_tide(s, regions, strength)
+        if painted is not None:
+            return painted
     alternative = object_scene(s, regions, strength, fill)
     if alternative is not None:
+        # A tiny articulated detail should not suppress the illumination
+        # of the rest of a poster.
+        if (
+            alternative.name == "folded-wing"
+            and scene.name == "light-sweep"
+            and alternative.control.mean() < 0.02
+        ):
+            alternative.illumination = scene
+            alternative.info["ambient"] = scene.name
+            alternative.control = np.maximum(alternative.control, scene.control)
         return alternative
     if find(regions, "raindrops rain raindrop") and s.score("rain") > 0.26 and s.peak("water") > 0.3:
         return Shower(s, strength)
     if (
-        find(regions, "feather smoke plume vapor")
+        (find(regions, "feather smoke plume vapor") or (s.score("smoke") > 0.7 and find(regions, "cloud")))
         and s.peak("building") < 0.35
         and (s.score("smoke") > 0.32 or find(regions, "plume"))
     ):
@@ -439,7 +486,10 @@ def direct(s, regions, strength, fill):
     ):
         return WeatherScene(s, strength, regions, "moving-mist")
     if (s.peak("foliage") > 0.39 and trees and (s.score("circle", "line") < 0.3 or find(trees, "frond"))) or (
-        clouds and s.peak("cloud") > 0.5 and s.peak("sky") > 0.46 and s.peak("water") < 0.49
+        (clouds or s.intent == "air")
+        and s.peak("cloud") > 0.5
+        and s.peak("sky") > 0.46
+        and s.peak("water") < 0.49
     ):
         return WeatherScene(s, strength, regions, "canopy")
     if scene.name in (
@@ -459,6 +509,8 @@ def direct(s, regions, strength, fill):
         design = artwork(s, regions, strength)
         if design is not None:
             return design
+    if scene.name == "paper-motion" and (scene.guard.mean() > 0.50 or s.peak("type") > 0.62):
+        return Sheen(s, strength)
     if scene.name in ("paper-motion", "ink-flex", "light-sweep") and s.score("line") > 0.40:
         tone = cv2.cvtColor(s.image, cv2.COLOR_RGB2GRAY)
         mid = np.median(tone)
@@ -493,8 +545,6 @@ def compose(
     scene = direct(s, regions, strength, fill)
     if isinstance(scene, FlameScene):
         protect_burner(scene)
-    if advice:
-        scene.info["advice"] = advice
     if scene.name in (
         "snowfall",
         "floating-lights",
@@ -505,6 +555,10 @@ def compose(
         scene.guard = np.maximum(scene.guard, caption_margin(s))
     if scene.name == "light-sweep":
         scene.guard = np.maximum(scene.guard, np.clip((image.min(2).astype(np.float32) - 195) / 49, 0, 1))
+        if s.student and isinstance(scene, AtmosphereScene) and faint_sweep(scene):
+            scene = ReliefLight(s, strength)
+    if advice:
+        scene.info["advice"] = advice
     if scene.name == "orbit-light":
         for item in find(regions, "circle disc orb sphere"):
             if item.action == "protect" and item.mask.mean() < 0.65:

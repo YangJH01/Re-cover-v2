@@ -134,6 +134,14 @@ class QuillScene(Scene):
         self.control *= 1 - self.guard
         self.control *= 1 - smooth(self.y, y0 + 1.08 * h, y0 + 1.48 * h)
         self.grip = np.exp(-((self.dx / w) ** 2 + (self.dy / h) ** 2) * 8)
+        if self.guard.any():
+            # Backward sampling outside a caption can still pick up a second
+            # copy of its ink. Keep the entire stroke within its free distance.
+            free = cv2.distanceTransform(np.uint8(self.guard < 0.1), cv2.DIST_L2, 5)
+            reach = strength * (0.052 * np.hypot(self.dx, self.dy) + 3.25 * u)
+            limit = smooth((free - 1) / np.maximum(1.0, 1.65 * reach))
+            self.control *= limit
+            self.grip *= limit
         self.phase = length * tau * 0.82 + self.dy / h
         self.edge = smooth(f.mean(2), 118, 179) * self.control
         self.info = {"pivot": [round(cx), round(cy)]}

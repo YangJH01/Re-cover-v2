@@ -126,12 +126,12 @@ def crosses_rim(regions, circle):
 class WheelScene(Scene):
     """Rotate a round motif inside its printed outline and move reflection across the rim."""
 
-    def __init__(self, s, strength, circle, regions=()):
+    def __init__(self, s, strength, circle, regions=(), *, fixed=False):
         super().__init__(s.image, strength, "dial", s.guard)
         score, cx, cy, r, count = circle
         # A low-resolution student mask cannot certify that a single
         # circular boundary is free of intersecting foreground shapes.
-        self.fixed = crosses_rim(regions, circle) or (getattr(s, "student", False) and count < 4)
+        self.fixed = fixed or crosses_rim(regions, circle) or (getattr(s, "student", False) and count < 4)
         spin = not self.fixed and count >= 5 and r > 0.28 * min(self.h, self.w)
         clear = False
         if spin:
@@ -161,6 +161,10 @@ class WheelScene(Scene):
             r + max(1, 0.009 * r),
         )
         self.matte = (self.mask > 0.5).astype(np.uint8)
+        if self.fixed:
+            # The artwork stays still. Dimming only the printed strokes
+            # avoids a static rectangular cutout in the reflected light.
+            self.guard = 0.42 * print_strokes(s)
         self.control = self.mask * (1 - self.guard)
         self.spin = spin
         self.info = {
@@ -592,6 +596,13 @@ class RadianceScene(Scene):
             "orb moon beam ring nebula star burst glow planet light streak lamp diamond line",
         )
         bright = smooth(value, 72, 221)
+        if kind == "street-lights" and np.count_nonzero(bright > 0.02) < 0.001 * value.size:
+            # Recover lights that are still brighter than their surroundings
+            # in a low-key picture, without amplifying a uniform black plate.
+            mid, dim, high = np.percentile(value[::2, ::2], [50, 90, 99.95]).tolist()
+            if high > mid + 18:
+                bright = 1.85 * smooth(value, max(mid + 8, dim), max(high, dim + 12))
+                self.info["dark_lights"] = True
         saturation = smooth(hue, 22, 99)
         self.control = bright * (0.58 + 0.42 * saturation)
         if targets:

@@ -82,7 +82,9 @@ def find(parts, query):
 
 
 def animal_scene(s, parts, strength):
-    if s.score("animal") < 0.46:
+    body = find(parts, "animal") if getattr(s, "student", False) else []
+    portrait = body and find(parts, "ear") and s.peak("face") > 0.45
+    if s.score("animal") < 0.46 and not portrait:
         return None
     eyes = [r for r in find(parts, "eye") if r.quality > 0.69 and 0.0005 < r.mask.mean() < 0.065]
     ears = [
@@ -91,7 +93,7 @@ def animal_scene(s, parts, strength):
         if r.quality > 0.67 and 0.002 < r.mask.mean() < 0.21 and r.action != "protect"
     ]
     if eyes and (ears or any(e.action == "glow" for e in eyes)):
-        return AnimalScene(s, strength, eyes[:2], ears[:2])
+        return AnimalScene(s, strength, eyes[:2], ears[:2], body)
     return None
 
 
