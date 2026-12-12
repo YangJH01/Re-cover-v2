@@ -82,7 +82,10 @@ class MotionService:
     ) -> tuple[Path, Path]:
         source = self.settings.inputs_dir / image_filename
         video, thumb = render_dir / "video.mp4", render_dir / "thumb.jpg"
-        with tempfile.TemporaryDirectory(dir=render_dir) as folder:
+        # The output name already contains the 64-digit cache key. Nesting it
+        # under that same key crosses Windows MAX_PATH in deep installations.
+        # A sibling staging area stays on the same volume for atomic replace.
+        with tempfile.TemporaryDirectory(dir=render_dir.parent) as folder:
             staging = Path(folder)
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
