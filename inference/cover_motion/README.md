@@ -23,10 +23,31 @@ python -m inference.cover_motion a.jpg b.png --model my-model --out outputs/hq -
 
 `--strength`의 범위는 0~2이고 기본은 1이다. 0이면 움직임을 적용하지 않는다. `--motion-only`로 재질 모델을 제외하고 `--no-layers`로 전경 분리를 생략할 수 있다. 여러 장을 함께 처리할 때는 파일 이름이 겹치지 않아야 한다. 출력할 폴더의 같은 이름 MP4는 인코딩 성공 후 교체된다. `--save-maps`는 예측, 후처리된 흐름, 흔들림, 물결, 글자 보호 영역을 NumPy 아카이브에도 저장한다. 기록하는 `total_s`에는 추가 지도 저장, 모델 로드, 파이썬 시작 비용이 빠져 있다.
 
-1. [encoder.py](encoder.py)에서 이미지 비율에 가까운 패치 격자를 정하고 마지막 층과 선택적으로 8번째 층의 특징을 추출한다.
+1. [inputs.py](inputs.py)에서 이미지 비율에 가까운 패치 격자를 정하고 [encoder.py](encoder.py)에서 마지막 층과 선택적으로 8번째 층의 특징을 추출한다.
 2. [head.py](head.py)의 출력은 흐름 벡터 2개 성분, 흔들림 축 2개 성분, 다섯 효과의 활성 로짓이다. 한 패치에 여러 효과가 겹칠 수 있다.
 3. [planner.py](planner.py)는 예측을 결합하고 글자를 보호한다. 천과 머리카락에 국소적인 반응이 있으면 GrabCut으로 전경을 분리한다. 신뢰도가 낮을 때는 기존 밝은 부분의 빛만 변화시킨다.
 4. [render.py](render.py)는 시간 `i/N`을 사용한다. 마지막에 첫 프레임을 덧붙이지 않는다. 프레임은 메모리에 전부 쌓지 않고 인코더에 순서대로 전달한다.
+
+## PyTorch 없이 CPU에서 실행
+
+PyTorch로 학습한 모델을 한 번 내보내 두면, 실행 환경에는 ONNX Runtime과 영상 처리 라이브러리만 필요하다. 원본 모델과 변환본은 서로 다른 디렉터리에 보관한다.
+
+학습 환경에서 실행하는 변환 예시다. `my-model/encoder/`에 로컬 DINOv2 Small 체크포인트가 있어야 한다.
+
+```bash
+python -m pip install onnx==1.23.2 onnxruntime==1.32.0
+python -m inference.cover_motion.export my-model outputs/lite --bits 8
+python -m inference.cover_motion.export my-model outputs/reference --bits 32
+```
+
+아래는 별도의 추론 환경에서 실행한다. `motion.onnx`에는 인코더, 움직임 헤드, 원본에 있었던 경우 재질 헤드까지 들어 있다. `ppocr.onnx`는 글자 보호를 위한 별도 파일로 함께 복사된다. 출력 경로의 기존 MP4는 인코딩 성공 후 교체된다.
+
+```bash
+python -m pip install -r inference/cover_motion/requirements-lite.txt
+python -m inference.cover_motion cover.jpg --model outputs/lite --out outputs/loops --device cpu
+```
+
+`--bits 8`은 ONNX Runtime의 MatMulNBits 연산으로 상수 행렬 가중치를 대칭 8비트, 블록 64개 단위로 압축한다. 활성값과 합성곱에는 부동소수점 연산을 쓴다. 크기 절감과 실행 속도는 별도로 비교한다. `--bits 32`를 기준으로 두면 런타임을 바꾼 영향과 압축 효과를 구분할 수 있다. 두 경우 모두 `--device cuda`와 `--encoder`는 사용할 수 없다. `--motion-only`, `--no-layers`, `--save-maps`는 두 실행 환경에서 같은 의미다.
 
 ## 움직임 학습
 
@@ -51,7 +72,7 @@ python -m inference.cover_motion.train test outputs/cache outputs/split.json out
 
 ## 선택적인 재질 모델
 
-[material.py](material.py)의 `MATERIALS` 순서를 따라 `queries.json`에 속성명과 해당 키워드 배열을 저장한다. `index.json`에는 id와 group을, 작품별 `<id>.npz`에는 마지막 층 단위 벡터 `features`(384×H×W)와 동일한 격자로 평균한 `target`(13×H×W, 0~1)을 둔다. 실험에서는 [CLIPSeg](https://huggingface.co/CIDAS/clipseg-rd64-refined)의 영역 점수를 사용했다. 별도 보류 작품은 이 자료에서도 제외해야 한다. 첫 명령은 교사 점수와의 일치도를 검증하고 두 번째 명령은 같은 데이터 전부로 재학습한다.
+[inputs.py](inputs.py)의 `MATERIALS` 순서를 따라 `queries.json`에 속성명과 해당 키워드 배열을 저장한다. `index.json`에는 id와 group을, 작품별 `<id>.npz`에는 마지막 층 단위 벡터 `features`(384×H×W)와 동일한 격자로 평균한 `target`(13×H×W, 0~1)을 둔다. 실험에서는 [CLIPSeg](https://huggingface.co/CIDAS/clipseg-rd64-refined)의 영역 점수를 사용했다. 별도 보류 작품은 이 자료에서도 제외해야 한다. 첫 명령은 교사 점수와의 일치도를 검증하고 두 번째 명령은 같은 데이터 전부로 재학습한다.
 
 ```bash
 python -m inference.cover_motion.material data/appearance outputs/appearance-check

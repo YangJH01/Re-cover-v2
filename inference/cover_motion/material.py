@@ -14,24 +14,8 @@ from safetensors.torch import save_file
 from torch import nn
 from torch.nn import functional as F
 
-from .encoder import REVISION
+from .inputs import MATERIALS, REVISION
 from .metrics import average_precision
-
-MATERIALS = (
-    "fabric",
-    "hair",
-    "sky",
-    "water",
-    "fire",
-    "foliage",
-    "face",
-    "type",
-    "figure",
-    "light",
-    "flag",
-    "apparel",
-    "falls",
-)
 
 
 class MaterialHead(nn.Module):

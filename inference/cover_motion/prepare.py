@@ -15,7 +15,8 @@ import cv2
 import numpy as np
 import torch
 
-from .encoder import PatchEncoder, grid_size, open_rgb
+from .encoder import PatchEncoder
+from .inputs import grid_size, open_rgb
 
 
 def strengths(maps):

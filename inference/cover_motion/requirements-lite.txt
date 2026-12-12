@@ -1,0 +1,7 @@
+# Inference only, tested on Windows x64 and CPython 3.11.
+onnxruntime==1.32.0
+numpy==2.4.6
+pillow==13.0.0
+opencv-python==5.1.0.95
+imageio==2.38.2
+imageio-ffmpeg==0.8.2

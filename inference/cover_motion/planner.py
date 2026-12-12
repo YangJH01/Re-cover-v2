@@ -6,6 +6,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+SUPPORT_FLOOR = 0.22
+
 
 def smoothstep(value, low, high):
     t = np.clip((value - low) / (high - low), 0, 1)
@@ -98,7 +100,7 @@ def refine_cutout(image, seed, prior):
     return result
 
 
-def isolate(image, prior):
+def isolate(image, prior, *, hair=False):
     """Refine one localized fabric/hair proposal. Reject a catastrophic flood."""
     h, w = image.shape[:2]
     if peak(prior) <= 0 or min(h, w) < 32:
@@ -110,6 +112,10 @@ def isolate(image, prior):
     far = cv2.distanceTransform(1 - seed, cv2.DIST_L2, 3) > 0.34 * min(h, w)
     labels = np.full((h, w), cv2.GC_PR_BGD, np.uint8)
     labels[far] = cv2.GC_BGD
+    if hair:
+        # A similarly colored garment can be connected to the hair. Keep
+        # GrabCut inside the region where a hair displacement is supported.
+        labels[prob < SUPPORT_FLOOR] = cv2.GC_BGD
     labels[prob > 0.58] = cv2.GC_PR_FGD
     labels[prob > 0.93] = cv2.GC_FGD
     if not np.any(labels == cv2.GC_FGD) or not np.any(labels == cv2.GC_BGD):
@@ -177,10 +183,10 @@ def make_plan(image, prediction, materials, detected_text, *, layers=True):
             subject = "fabric"
             prior = cloth
         if subject != "scene":
-            confidence = full(smoothstep(prior / max(peak(prior), 0.01), 0.22, 0.90))
+            confidence = full(smoothstep(prior / max(peak(prior), 0.01), SUPPORT_FLOOR, 0.90))
             support = np.maximum(support, confidence)
             if layers and ink.mean() < 0.07:
-                cutout = isolate(image, prior)
+                cutout = isolate(image, prior, hair=subject == "hair")
             if cutout is not None:
                 if subject == "fabric":
                     cutout = refine_cutout(image, cutout, confidence)

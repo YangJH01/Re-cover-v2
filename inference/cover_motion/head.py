@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 from torch import nn
 from torch.nn import functional as F
 
-from .encoder import REVISION
+from .inputs import REVISION
 
 EFFECTS = ("flow", "shake", "wave", "foliage", "ripple")
 ARCHITECTURES = ("linear", "point", "spatial")

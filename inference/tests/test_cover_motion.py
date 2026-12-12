@@ -9,11 +9,13 @@ import numpy as np
 import torch
 from PIL import Image
 
-from inference.cover_motion.animate import display_image
+from inference.cover_motion.animate import CoverAnimator, display_image
 from inference.cover_motion.encoder import grid_size
 from inference.cover_motion.head import MotionHead, head_loss, load_head, save_head
+from inference.cover_motion.inputs import MEAN, STD
+from inference.cover_motion.lite import inputs
 from inference.cover_motion.metrics import average_precision, vector_metrics
-from inference.cover_motion.planner import Plan, make_plan
+from inference.cover_motion.planner import Plan, isolate, make_plan
 from inference.cover_motion.prepare import prepare_view
 from inference.cover_motion.render import Loop, write_loop
 from inference.cover_motion.split import split_groups
@@ -21,6 +23,31 @@ from inference.cover_motion.train import check_cache, split_rows
 
 
 class PatchLearningTests(unittest.TestCase):
+    def test_cpu_input_normalization_and_aspect(self):
+        sample = np.random.default_rng(7).integers(0, 256, (48, 64, 3), dtype=np.uint8)
+        for shape, budget in [((1600, 900), 576), ((512, 512), 1296), ((220, 300), 576)]:
+            image = Image.fromarray(sample).resize(shape)
+            w, h = grid_size(shape, budget)
+            expected = image.resize((w * 14, h * 14), Image.Resampling.BICUBIC)
+            x = torch.from_numpy(np.array(expected)).permute(2, 0, 1) / 255
+            x = (x - torch.tensor(MEAN)[:, None, None]) / torch.tensor(STD)[:, None, None]
+            pixels = inputs(image, budget)["pixels"]
+            self.assertEqual(pixels.dtype, np.float32)
+            self.assertTrue(pixels.flags.c_contiguous)
+            np.testing.assert_array_equal(pixels, x[None].numpy())
+
+    def test_model_directory_has_unambiguous_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            with self.assertRaises(FileNotFoundError):
+                CoverAnimator(folder)
+            (folder / "motion.onnx").touch()
+            with self.assertRaisesRegex(ValueError, "CPU"):
+                CoverAnimator(folder, device="cuda")
+            (folder / "head.safetensors").touch()
+            with self.assertRaisesRegex(ValueError, "separate"):
+                CoverAnimator(folder)
+
     def test_aspect_and_crop_units(self):
         self.assertEqual(grid_size((1600, 900), 576), (32, 18))
         self.assertEqual(grid_size((800, 800), 576), (24, 24))
@@ -96,6 +123,16 @@ class PatchLearningTests(unittest.TestCase):
 
 
 class RenderTests(unittest.TestCase):
+    def test_hair_mask_stays_on_supported_part_of_same_color_object(self):
+        rgb = np.full((128, 128, 3), 20, np.uint8)
+        rgb[15:100, 40:80] = [150, 80, 90]
+        prior = np.zeros((128, 128), np.float32)
+        prior[15:50, 40:80] = 1
+        mask = isolate(rgb, prior, hair=True)
+        self.assertIsNotNone(mask)
+        self.assertTrue(mask[25:40, 45:75].all())
+        self.assertFalse(mask[50:].any())
+
     def setUp(self):
         self.image = np.random.default_rng(7).integers(0, 256, (48, 84, 3), dtype=np.uint8)
         self.zero = np.zeros(self.image.shape[:2], np.float32)

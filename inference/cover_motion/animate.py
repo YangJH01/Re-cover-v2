@@ -6,12 +6,9 @@ from pathlib import Path
 from time import perf_counter
 
 import numpy as np
-import torch
 from PIL import Image
 
-from .encoder import PatchEncoder, grid_size, open_rgb
-from .head import load_head
-from .material import load_material
+from .inputs import grid_size, open_rgb
 from .planner import TextGuard, make_plan
 from .render import Loop, write_loop
 
@@ -29,26 +26,53 @@ class CoverAnimator:
     """Load once, then call animate for each new cover."""
 
     def __init__(self, model: Path, *, device=None, encoder=None, motion_only=False):
+        self.guard = TextGuard(model / "ppocr.onnx") if (model / "ppocr.onnx").is_file() else None
+        self._lite = None
+        self._cuda = None
+        if (model / "motion.onnx").is_file():
+            if (model / "head.safetensors").is_file():
+                raise ValueError("Use separate directories for ONNX and PyTorch checkpoints")
+            if encoder is not None or (device is not None and str(device) != "cpu"):
+                raise ValueError("The ONNX model runs on CPU with its own encoder")
+            from .lite import LitePredictor
+
+            self.device = "cpu"
+            self._lite = LitePredictor(model / "motion.onnx", motion_only)
+            return
+
+        if not (model / "head.safetensors").is_file():
+            raise FileNotFoundError(f"Expected motion.onnx or head.safetensors in {model}")
+        import torch
+
+        from .encoder import PatchEncoder
+        from .head import load_head
+        from .material import load_material
+
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        if self.device.type == "cuda":
+            self._cuda = torch.cuda
         self.head, self.budget = load_head(model / "head.safetensors", self.device)
         self.material = None
         if (model / "material.safetensors").is_file() and not motion_only:
             self.material = load_material(model / "material.safetensors", self.device)
-        self.guard = TextGuard(model / "ppocr.onnx") if (model / "ppocr.onnx").is_file() else None
         weights = encoder or (model / "encoder" if (model / "encoder").is_dir() else None)
         self.encoder = PatchEncoder(weights, self.device)
 
-    @torch.inference_mode()
     def predict(self, image):
-        grid = grid_size(image.size, self.budget)
-        features = self.encoder(image, grid, intermediate=self.head.channels == 768)
-        output = self.head(features[None])[0].cpu().numpy()
-        materials = {}
-        if self.material is not None:
-            if self.budget != 1296:
-                features = self.encoder(image, grid_size(image.size, 1296))
-            materials = self.material.maps(features)
-        return output, materials
+        if self._lite is not None:
+            return self._lite.predict(image)
+        import torch
+
+        with torch.inference_mode():
+            grid = grid_size(image.size, self.budget)
+            features = self.encoder(image, grid, intermediate=self.head.channels == 768)
+            output = self.head(features[None])[0].cpu().numpy()
+            materials = {}
+            if self.material is not None:
+                if self.budget != 1296:
+                    features = self.encoder(image, grid_size(image.size, 1296))
+                materials = self.material.maps(features)
+            return output, materials
 
     def animate(
         self,
@@ -67,8 +91,8 @@ class CoverAnimator:
             raise ValueError("Choose a duration and frame rate giving at least two frames")
         if source.resolve() == dest.resolve():
             raise ValueError("Input and output must be distinct")
-        if self.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(self.device)
+        if self._cuda is not None:
+            self._cuda.reset_peak_memory_stats(self.device)
         start = perf_counter()
         image = open_rgb(source)
         rgb = display_image(image, side)
@@ -102,16 +126,17 @@ class CoverAnimator:
             "fps": fps,
             "subject": plan.subject,
             "cutout": plan.cutout is not None,
-            "material_model": bool(self.material),
+            "material_model": bool(materials),
             "text_detector": bool(self.guard),
             "device": str(self.device),
+            "runtime": "onnxruntime" if self._lite is not None else "torch",
             "decode_s": decoded - start,
             "predict_s": predicted - decoded,
             "plan_s": planned - predicted,
             "render_encode_s": done - planned,
             "total_s": done - start,
-            "peak_mib": torch.cuda.max_memory_allocated(self.device) / 2**20
-            if self.device.type == "cuda"
+            "peak_mib": self._cuda.max_memory_allocated(self.device) / 2**20
+            if self._cuda is not None
             else None,
         }
 
@@ -119,7 +144,9 @@ class CoverAnimator:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("images", type=Path, nargs="+")
-    parser.add_argument("--model", type=Path, required=True, help="Directory containing head.safetensors")
+    parser.add_argument(
+        "--model", type=Path, required=True, help="Directory with head.safetensors or motion.onnx"
+    )
     parser.add_argument("--encoder", type=Path, help="Local DINOv2 Small directory")
     parser.add_argument("--out", type=Path, default=Path("outputs/cover-motion"))
     parser.add_argument("--device", choices=("cpu", "cuda"))
